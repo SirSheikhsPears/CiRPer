@@ -1,0 +1,209 @@
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Web.Script.Serialization;
+
+namespace CrpInspector;
+
+internal sealed class Resource
+{
+    public int? Index;
+    public int Offset = -1, Size;
+    public string Name, Kind, Layer, Sha256, Error, Warning;
+    public Dictionary<string, object> Info = new();
+    public PeImage PE;
+    internal int Type = -1;
+    internal int End => Offset + Size;
+    internal bool CanExport => Sha256 != null;
+    internal string Value(string key) => Info.TryGetValue(key, out var value) ? value?.ToString() : null;
+    internal bool NeedsReview => PE != null || Error != null || Warning != null || Kind is "UNKNOWN" or "UNRESOLVED" ||
+        Info.ContainsKey("review") || Info.ContainsKey("assessment") || Info.ContainsKey("linkIssue") ||
+        Info.ContainsKey("scan") || Value("classification") is "Unresolved content" or "Invalid structure";
+}
+
+internal sealed partial class Package
+{
+    private const int MaxBytes = 256 * 1024 * 1024;
+    private readonly byte[] data;
+    private readonly string source;
+    private int children, candidates, images;
+    private bool limited;
+    public readonly string Name, Main, Sha256;
+    public readonly int Version, DataStart, IndexEnd, HeaderEnd;
+    public readonly uint PackageVersion;
+    public int Size => data.Length;
+    public string FileName => Path.GetFileName(source);
+    public readonly List<Resource> Records = new();
+    public readonly List<Resource> Rows = new();
+    public readonly List<string> Warnings = new();
+    public int Matched { get; private set; }
+
+    private static string TypeName(int type) => type switch
+    {
+        1 => "Object", 2 => "Material", 3 => "Texture", 4 => "StaticMesh",
+        50 => "Text", 51 => "Assembly", 52 => "Data", 53 => "Package",
+        80 => "Locale", 81 => "LocaleOverride", 100 => "MapMetaData", 101 => "SaveGameMetaData",
+        102 => "SystemMapMetaData", 103 => "CustomAssetMetaData", 104 => "ColorCorrection",
+        105 => "DistrictStyleMetaData", 106 => "MapThemeMetaData", 107 => "MapThemeMapMetaData",
+        108 => "ScenarioMetaData", _ => "UNKNOWN"
+    };
+
+    private static string Hex(byte[] value) => BitConverter.ToString(value).Replace("-", "").ToLowerInvariant();
+
+    private static void LocalFile(string path, bool input)
+    {
+        if (path.Length < 4 || path[1] != ':' || path[2] != '\\' || path.IndexOf(':', 2) >= 0 ||
+            new DriveInfo(path.Substring(0, 3)).DriveType is not (DriveType.Fixed or DriveType.Removable))
+            throw new IOException("Select a file on a local drive.");
+        for (var dir = Directory.GetParent(path); dir != null; dir = dir.Parent)
+            if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Select a local directory without redirection.");
+        if (input && (File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0)
+            throw new IOException("A regular local copy of the CRP file is required.");
+    }
+
+    private static FileStream OpenSource(string path)
+    {
+        LocalFile(path, true);
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
+    }
+
+    public static Package Open(string path)
+    {
+        using var file = OpenSource(path);
+        long size = file.Length;
+        if (size < 6 || size > MaxBytes) throw new InvalidDataException("File is too short or exceeds 256 MiB.");
+        var bytes = new byte[(int)size];
+        for (int p = 0; p < bytes.Length;)
+        {
+            int n = file.Read(bytes, p, bytes.Length - p);
+            if (n == 0) throw new EndOfStreamException();
+            p += n;
+        }
+        return new Package(path, bytes);
+    }
+
+    private Package(string path, byte[] bytes)
+    {
+        source = path;
+        data = bytes;
+        var r = new Reader(data, 0, Size);
+        if (r.U32() != 0x50415243) throw new InvalidDataException("Missing CRAP header.");
+        Version = r.U16();
+        if (Version > 13) throw new InvalidDataException("Unknown CRAP format v" + Version);
+        if (Version == 0) Warnings.Add("v0 • Game compatibility rule for versions < 2. No evidence of a released format.");
+        Name = r.Str(4096);
+        r.Str(); // Encrypted author, left opaque.
+        PackageVersion = r.U32();
+        Main = r.Str(4096);
+        int count = r.Count(22, 32768);
+        long first = r.I64();
+        HeaderEnd = r.Position;
+        if (first < HeaderEnd || first > Size) throw new InvalidDataException("Invalid data start offset.");
+        DataStart = (int)first;
+        r = new Reader(data, 0, Math.Min(DataStart, 16 * 1024 * 1024));
+        r.Skip(HeaderEnd);
+        for (int i = 0; i < count; i++)
+        {
+            int indexOffset = r.Position;
+            string name = r.Str(4096), stored = r.Str(256);
+            int rawType = r.I32();
+            // Package.RemapAssetType maps only the four original non-Unity codes.
+            int type = Version < 2 && rawType is >= 5 and <= 8 ? rawType + 45 : rawType;
+            long relative = r.I64(), length = r.I64();
+            var row = new Resource
+            {
+                Layer = "record", Index = i, Name = name, Kind = TypeName(type), Type = type,
+                Info = { ["indexOffset"] = indexOffset, ["rawType"] = rawType, ["type"] = type,
+                    ["relative"] = relative.ToString(), ["declaredLength"] = length.ToString(), ["stored"] = stored }
+            };
+            // Validate Int64 operands before either addition or narrowing.
+            if (relative < 0 || relative > Size - first || length < 0 || length > Size - first - relative)
+                row.Error = "Invalid record range";
+            else
+            {
+                row.Offset = DataStart + (int)relative;
+                row.Size = (int)length;
+            }
+            Records.Add(row);
+        }
+        IndexEnd = r.Position;
+        var gaps = FindGaps();
+        using var sha = SHA256.Create();
+        using var md5 = MD5.Create();
+        Sha256 = Hex(sha.ComputeHash(data));
+        long work = 5L * Size + 16777216;
+        int descriptions = 32 * 1024 * 1024;
+        var json = new JavaScriptSerializer();
+        void Charge(Resource item)
+        {
+            work -= item.Size;
+            if (work < 0) throw new InvalidDataException("Total range size limit exceeded.");
+            item.Sha256 = Hex(sha.ComputeHash(data, item.Offset, item.Size));
+        }
+        void Append(Resource item)
+        {
+            ChargeText(json.Serialize(item).Length);
+            Rows.Add(item);
+        }
+        void ChargeText(int length)
+        {
+            descriptions -= length;
+            if (descriptions < 0) throw new InvalidDataException("Resource description limit exceeded.");
+        }
+
+        foreach (var owner in Records.Concat(gaps))
+        {
+            if (owner.Offset < 0) { Append(owner); continue; }
+            Charge(owner);
+            if (owner.Layer == "record")
+            {
+                string hash = Hex(md5.ComputeHash(data, owner.Offset, owner.Size));
+                owner.Info["md5"] = hash;
+                if (string.Equals(hash, owner.Value("stored"), StringComparison.OrdinalIgnoreCase)) Matched++;
+                else owner.Error = owner.Error == null ? "MD5 mismatch" : owner.Error + " · MD5 mismatch";
+            }
+            var parts = Contents(owner);
+            Append(owner);
+            foreach (var part in parts)
+            {
+                Charge(part);
+                Append(part);
+            }
+        }
+        // Charge only new JSON members, including the separator and colon.
+        Classify((item, key, value) =>
+        {
+            ChargeText(json.Serialize(key).Length + json.Serialize(value).Length + (item.Info.Count == 0 ? 1 : 2));
+            item.Info.Add(key, value);
+        });
+        int errors = Records.Count(x => x.Error != null);
+        if (errors > 0) Warnings.Add($"Range or MD5 errors in {errors} records.");
+        if (gaps.Count > 0) Warnings.Add($"Unindexed ranges: {gaps.Count}.");
+        if (limited) Warnings.Add("MZ signature limit reached. PE scan incomplete.");
+        if (Main.Length > 0 && !Records.Any(x => x.Name == Main)) Warnings.Add("Main asset missing from index.");
+    }
+
+    private List<Resource> FindGaps()
+    {
+        var gaps = new List<Resource>();
+        void Gap(int start, int end)
+        {
+            if (end > start) gaps.Add(new Resource { Layer = "gap", Name = "Unindexed data",
+                Kind = "UNKNOWN", Offset = start, Size = end - start });
+        }
+        Gap(IndexEnd, DataStart);
+        int stop = DataStart;
+        Resource last = null;
+        foreach (var row in Records.Where(x => x.Size > 0).OrderBy(x => x.Offset))
+        {
+            if (row.Offset < stop) row.Error = last.Error = "Overlapping ranges";
+            else Gap(stop, row.Offset);
+            if (row.End > stop) { stop = row.End; last = row; }
+        }
+        Gap(stop, Size);
+        return gaps;
+    }
+}

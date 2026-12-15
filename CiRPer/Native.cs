@@ -1,0 +1,333 @@
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.RegularExpressions;
+using Props = System.Collections.Generic.Dictionary<string, object>;
+
+namespace CrpInspector;
+
+// One bounded Package.Asset. Serialized type names are identifiers, never CLR types.
+internal static class Native
+{
+    private static readonly HashSet<string> Strings = new(StringComparer.Ordinal)
+    {
+        "System.String", "System.DateTime", "ColossalFramework.Packaging.Package+Asset",
+        "UnityEngine.GameObject", "UnityEngine.Mesh", "UnityEngine.Material",
+        "BuildingInfoGen", "PropInfoGen", "TreeInfoGen", "VehicleInfoGen", "ItemClass",
+        "CombinedMilestone", "ManualMilestone", "BuildingInfo", "TransportInfo", "NetInfo", "TreeInfo"
+    };
+
+    private static readonly HashSet<string> Integers = new(StringComparer.Ordinal)
+    {
+        "System.Int32", "System.UInt32", "System.Single", "ItemClass+Placement", "ItemClass+Availability",
+        "ItemClass+Level", "ItemClass+Service", "ItemClass+SubService", "Vehicle+Flags", "CitizenInstance+Flags",
+        "NetInfo+ConnectGroup", "SteamHelper+DLC_BitMask", "SteamHelper+ExpansionBitMask",
+        "SteamHelper+ModderPackBitMask", "SteamHelper+ModderPackBitMask1", "SteamHelper+ModderPackBitMask2",
+        "CustomAssetMetaData+Type", "VehicleInfo+VehicleType", "BuildingInfo+PlacementMode",
+        "BuildingInfo+ZoningMode", "PropInfo+DoorType", "LightEffect+BlinkType", "UnlockManager+Milestone",
+        "VehicleParked+Flags", "VehicleInfo+VehicleCategoryPart1", "VehicleInfo+VehicleCategoryPart2",
+        "NetNode+Flags", "NetNode+Flags2", "Building+Flags", "Building+Flags2", "UnityEngine.Color32",
+        "UnlockManager+Feature", "EventManager+EventType"
+    };
+
+    private static readonly string[] AssetTypes =
+    {
+        "Building", "Prop", "Tree", "Vehicle", "Trailer", "Unknown", "SubBuilding", "PropVariation",
+        "Citizen", "Road", "RoadElevation", "Pillar", "Sponsor", "RaceTeam", "ParadeGroup", "RaceEvent"
+    };
+
+    private static string Header(Reader r, out bool canonical)
+    {
+        canonical = false;
+        if (r.Bool()) return null;
+        string aqn = r.Str(2048);
+        if (Regex.IsMatch(aqn, @"\ASystem\.Collections\.Generic\.Dictionary`2\[\[System\.String, mscorlib,[^\[\]]*\],\[System\.Byte\[\], mscorlib,[^\[\]]*\]\], mscorlib,[^\[\]]*\z"))
+        {
+            // The display token alone is not proof of the generic wire type.
+            const string core = @"mscorlib, Version=[0-9]+(?:\.[0-9]+){3}, Culture=neutral, PublicKeyToken=b77a5c561934e089";
+            canonical = Regex.IsMatch(aqn, @"\ASystem\.Collections\.Generic\.Dictionary`2\[\[System\.String, " +
+                core + @"\],\[System\.Byte\[\], " + core + @"\]\], " + core + @"\z");
+            return "Dictionary<string,byte[]>";
+        }
+        string[] names = aqn.Split(new[] { ", " }, 3, StringSplitOptions.None);
+        string type = names[0];
+        string assembly = type.StartsWith("System.", StringComparison.Ordinal) ? "mscorlib" :
+            type.StartsWith("UnityEngine.", StringComparison.Ordinal) ? "UnityEngine" :
+            type.StartsWith("ColossalFramework.", StringComparison.Ordinal) ? "ColossalManaged" : "Assembly-CSharp";
+        if (type.Length == 0 || names.Length < 2 || names[1] != assembly)
+            throw new InvalidDataException("Unknown type " + Reader.Clip(aqn, 150));
+        if (type is "CustomAssetMetaData" or "AssetDataWrapper+UserAssetData" or "ColossalFramework.Packaging.Package+Asset")
+            canonical = names.Length == 3 && Regex.IsMatch(names[2],
+                @"\AVersion=[0-9]+(?:\.[0-9]+){3}, Culture=neutral, PublicKeyToken=null\z");
+        return type;
+    }
+
+    public static Props Inspect(Reader r, int version, Action<int, int, string, string, Props> emit)
+    {
+        var info = new Props();
+        int offset = 0, blobs = 0;
+        string context = "UNKNOWN";
+
+        void Blob(string name, string path, int stride = 1)
+        {
+            if (++blobs > 4096) throw new InvalidDataException("Record block limit exceeded");
+            int size = r.Count(stride, r.Length) * stride;
+            emit(r.Skip(size), size, "BLOB", name, new Props { ["context"] = path });
+        }
+
+        int ArrayOf(int stride)
+        {
+            int count = r.Count(stride, r.Length);
+            r.Skip(count * stride);
+            return count;
+        }
+
+        void ReadStrings(int count)
+        {
+            for (int i = 0; i < count; i++) r.Str(4096);
+        }
+
+        // PackageHelper.CustomDeserialize. Nested parade arrays have fixed element types.
+        int Elements(string type)
+        {
+            int count = r.Count();
+            for (int i = 0; i < count; i++)
+            {
+                switch (type)
+                {
+                    case "ModInfo[]" or "VehicleInfo+VehicleTrailer[]": r.Str(4096); r.Skip(8); break;
+                    case "PropInfo+Variation[]" or "TreeInfo+Variation[]" or "DisasterProperties+DisasterSettings[]":
+                        r.Str(4096); r.Skip(4); break;
+                    case "PropInfo+Effect[]": r.Str(4096); r.Skip(24); break;
+                    case "BuildingInfo+Prop[]": ReadStrings(2); r.Skip(21); break;
+                    case "BuildingInfo+SubInfo[]": r.Str(4096); r.Skip(17); break;
+                    case "BuildingInfo+MeshInfo[]": r.Str(4096); r.Skip(version >= 9 ? 28 : 24); break;
+                    case "BuildingInfo+PathInfo[]":
+                        r.Str(4096); ArrayOf(12); ArrayOf(12); r.Skip(5);
+                        if (version >= 5) { ArrayOf(1); ArrayOf(4); ArrayOf(1); }
+                        if (version >= 11) r.Skip(2);
+                        break;
+                    case "VehicleInfo+Effect[]": r.Str(4096); r.Skip(version >= 10 ? 24 : 16); break;
+                    case "VehicleInfo+MeshInfo[]" or "ParadeGroupInfo+Prop[]": r.Str(4096); r.Skip(16); break;
+                    case "ParadeGroupInfo+Performer[]": r.Str(4096); r.Skip(16); r.Str(4096); break;
+                    case "ParadeGroupInfo+Vehicle[]":
+                        r.Str(4096); r.Skip(16);
+                        Elements("ParadeGroupInfo+Performer[]");
+                        Elements("ParadeGroupInfo+Prop[]");
+                        break;
+                    case "CitizenColors+ColorSet[]": r.Str(4096); ArrayOf(16); break;
+                    case "NetInfo+Lane[]":
+                        r.Skip(36);
+                        for (int j = r.Count(66); j > 0; j--)
+                        {
+                            r.Skip(28); ReadStrings(2); r.Skip(36);
+                            if (version >= 8) r.Skip(1);
+                            if (version >= 9) r.Skip(16);
+                        }
+                        r.Skip(version >= 9 ? 12 : 4);
+                        break;
+                    case "NetInfo+Segment[]": ReadStrings(4); r.Skip(version >= 11 ? 34 : 18); break;
+                    case "NetInfo+Node[]":
+                        ReadStrings(4); r.Skip(14);
+                        if (version >= 9)
+                        {
+                            r.Skip(8); ReadStrings(r.Count()); ReadStrings(r.Count()); r.Skip(5);
+                        }
+                        break;
+                    default: throw new InvalidDataException("Unknown layout " + type);
+                }
+            }
+            return count;
+        }
+
+        void Atlas(string name, string path)
+        {
+            if (version <= 3)
+            {
+                int width = r.I32(), height = r.I32();
+                Blob(name, path + $" · Color[{width} × {height}]", 16);
+            }
+            else Blob(name, path);
+            r.Str(4096); r.Skip(4);
+            for (int j = r.Count(17); j > 0; j--) { r.Skip(16); r.Str(4096); }
+        }
+
+        void Fields(string owner, Props summary)
+        {
+            int count = r.Count(1, 4096);
+            summary["fields"] = count;
+            for (int i = 0; i < count; i++)
+            {
+                string type = Header(r, out bool canonical);
+                if (type == null) continue;
+                string key = r.Str(512);
+                bool link = owner == "CustomAssetMetaData" && key == "userDataRef";
+                if (link && (summary.ContainsKey(key) || !canonical || type != "ColossalFramework.Packaging.Package+Asset"))
+                    summary["linkIssue"] = "Repeated or unsupported userDataRef field";
+                bool assetRef = key is "assetRef" or "imageRef" or "steamPreviewRef" or "userDataRef" or "localeOverrideRef";
+                // Prior to v3 a legacy field targeting Package.Asset stores its checksum as a string.
+                bool legacyAsset = version < 3 && assetRef &&
+                    (owner is "MetaData" or "CustomAssetMetaData" or "SystemMapMetaData" or "MapMetaData" or "SaveGameMetaData")
+                    && (type is "UnityEngine.Texture2D" or "System.Byte[]" or "System.String");
+                if (Strings.Contains(type) || legacyAsset ||
+                    (type == "PropInfo" && version >= 9) || ((type is "CitizenInfo" or "VehicleInfo") && version >= 12))
+                {
+                    string value = r.Str(4096);
+                    if (link && value.Length != 32) summary["linkIssue"] = "Invalid userDataRef length";
+                    if (link && value.Length == 32) summary[key] = value;
+                    else if (assetRef || key == "templateName") summary[key] = Reader.Clip(value, 256);
+                }
+                else if (Integers.Contains(type))
+                {
+                    int value = r.I32();
+                    if (type == "CustomAssetMetaData+Type")
+                        summary["assetType"] = value >= 0 && value < AssetTypes.Length ? AssetTypes[value] : value;
+                }
+                else switch (type)
+                {
+                    case "Dictionary<string,byte[]>":
+                        int keys = r.Count(5, 4096);
+                        summary["keys"] = keys;
+                        string path = owner + "." + key;
+                        bool assetMap = owner == "AssetDataWrapper+UserAssetData" && count == 1 &&
+                            key == "m_AssetData" && canonical;
+                        var seen = assetMap ? new HashSet<string>(StringComparer.Ordinal) : null;
+                        for (int j = 0; j < keys; j++)
+                        {
+                            string name = r.Str(1024);
+                            if (assetMap && !seen.Add(name)) summary["linkIssue"] = "Duplicate dictionary key";
+                            Blob(name, path);
+                        }
+                        if (assetMap) summary["dictionary"] = key;
+                        break;
+                    case "System.Byte[]" or "UnityEngine.Texture2D": Blob(key, owner); break;
+                    case "ColossalFramework.UI.UITextureAtlas": Atlas(r.Str(1024), owner + "." + key); break;
+                    case "MessageInfo": ReadStrings(4); break;
+                    case "System.Boolean": r.Bool(); break;
+                    case "System.Byte" or "System.SByte": r.Skip(1); break;
+                    case "System.Int16" or "System.UInt16": r.Skip(2); break;
+                    case "System.Int64" or "System.UInt64" or "UnityEngine.Vector2": r.Skip(8); break;
+                    case "UnityEngine.Vector3": r.Skip(12); break;
+                    case "UnityEngine.Vector4" or "UnityEngine.Color" or "UnityEngine.Quaternion": r.Skip(16); break;
+                    case "UnityEngine.Matrix4x4": r.Skip(64); break;
+                    case "System.String[]": ReadStrings(r.Count()); break;
+                    case "System.Boolean[]": ArrayOf(1); break;
+                    case "System.Int32[]" or "System.Single[]" or "TerrainModify+Surface[]": ArrayOf(4); break;
+                    case "UnityEngine.Vector2[]" or "RaceEventAI+TierInfo[]": ArrayOf(8); break;
+                    case "UnityEngine.Vector3[]": ArrayOf(12); break;
+                    case "UnityEngine.Vector4[]" or "UnityEngine.Color[]" or "UnityEngine.Quaternion[]" or "VehicleInfo+VehicleDoor[]":
+                        ArrayOf(16); break;
+                    case "DepotAI+SpawnPoint[]": ArrayOf(24); break;
+                    case "PropInfo+SpecialPlace[]": ArrayOf(28); break;
+                    case "BuildingAI+SpawnPoint[]": ArrayOf(32); break;
+                    case "PropInfo+ParkingSpace[]": ArrayOf(36); break;
+                    case "UnityEngine.Matrix4x4[]": ArrayOf(64); break;
+                    default:
+                        if (!type.EndsWith("[]", StringComparison.Ordinal))
+                            throw new InvalidDataException($"Unknown field {key} ({type})");
+                        int n = Elements(type);
+                        if (key is "m_lanes" or "m_segments" or "m_nodes" or "m_props" or "mods") summary[key] = n;
+                        break;
+                }
+            }
+        }
+
+        void GameObject()
+        {
+            info["tag"] = r.Str(512);
+            info["layer"] = r.I32();
+            info["active"] = r.Bool();
+            int count = r.Count(1, 1024);
+            info["components"] = count;
+            for (int i = 0; i < count; i++)
+            {
+                offset = r.Position;
+                context = $"GameObject[{i}]";
+                string component = Header(r, out _);
+                if (component == null) continue;
+                context = component;
+                var details = new Props();
+                switch (component)
+                {
+                    case "UnityEngine.Transform": r.Skip(40); break;
+                    case "UnityEngine.Animator": r.Skip(9); break;
+                    case "UnityEngine.MeshFilter": details["mesh"] = r.Str(128); break;
+                    case "UnityEngine.SkinnedMeshRenderer" or "UnityEngine.MeshRenderer":
+                        int materials = r.Count();
+                        details["materials"] = materials;
+                        ReadStrings(materials);
+                        if (component == "UnityEngine.SkinnedMeshRenderer") details["mesh"] = r.Str(128);
+                        break;
+                    default:
+                        if (!component.EndsWith("Info", StringComparison.Ordinal) && !component.EndsWith("AI", StringComparison.Ordinal))
+                            throw new InvalidDataException("Unknown component");
+                        Fields(component, details);
+                        break;
+                }
+                emit(offset, r.Position - offset, "COMPONENT", component, details);
+            }
+        }
+
+        try
+        {
+            string root = Header(r, out bool knownIdentity) ?? throw new InvalidDataException("Empty object");
+            context = root;
+            info["root"] = root;
+            if (!knownIdentity && (root is "CustomAssetMetaData" or "AssetDataWrapper+UserAssetData"))
+                info["linkIssue"] = "Unsupported native type identity";
+            string name = r.Str(2048);
+            info["name"] = name;
+            switch (root)
+            {
+                case "UnityEngine.GameObject": GameObject(); break;
+                case "UnityEngine.Texture2D" or "ColossalFramework.Importers.Image":
+                    info["linear"] = r.Bool();
+                    if (version >= 6) info["aniso"] = r.I32();
+                    Blob(name, root);
+                    break;
+                case "ColossalFramework.UI.UITextureAtlas": Atlas(name, root); break;
+                case "UnityEngine.Mesh":
+                    info["vertices"] = ArrayOf(12);
+                    foreach (int stride in new[] { 16, 8, 12, 16, 32, 64 }) ArrayOf(stride);
+                    int subMeshes = r.Count(4);
+                    info["subMeshes"] = subMeshes;
+                    for (int i = 0; i < subMeshes; i++) ArrayOf(4);
+                    break;
+                case "UnityEngine.Material":
+                    info["shader"] = r.Str(2048);
+                    int properties = r.Count(6);
+                    info["properties"] = properties;
+                    for (int i = 0; i < properties; i++)
+                    {
+                        int kind = r.I32();
+                        r.Str(4096);
+                        if (kind is 0 or 1) r.Skip(16);
+                        else if (kind == 2) r.Skip(4);
+                        else if (kind == 3) { if (!r.Bool()) r.Str(4096); }
+                        else throw new InvalidDataException("Unknown material property");
+                    }
+                    break;
+                default:
+                    if (!root.EndsWith("MetaData", StringComparison.Ordinal) && !root.EndsWith("InfoGen", StringComparison.Ordinal) &&
+                        root != "AssetDataWrapper+UserAssetData") throw new InvalidDataException("Unknown object");
+                    Fields(root, info);
+                    break;
+            }
+            if (r.Remaining != 0)
+            {
+                offset = r.Position;
+                context = root;
+                // Some legacy records include zero-filled tails in the indexed size and MD5.
+                if (!r.ZerosLeft()) throw new InvalidDataException("Remaining record bytes");
+                emit(offset, r.Remaining, "UNKNOWN", "Zero-filled bytes after object", new Props { ["context"] = root });
+            }
+        }
+        catch (InvalidDataException error)
+        {
+            info["warning"] = $"{error.Message} (+{r.Position})";
+            if (offset < r.Length)
+                emit(offset, r.Length - offset, "UNRESOLVED", context, new Props { ["warning"] = info["warning"] });
+        }
+        return info;
+    }
+}
