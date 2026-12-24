@@ -73,7 +73,7 @@ internal static class Native
         void Capture(Props summary, params string[] reference)
         {
             int cost = 32;
-            foreach (string value in reference) cost += value.Length;
+            foreach (string value in reference) cost += value?.Length ?? 0;
             if (cost > referenceBudget)
             {
                 summary["resourceReferencesPartial"] = true;
@@ -189,6 +189,11 @@ internal static class Native
                 if (owner == "NetInfo" && (key is "m_segments" or "m_nodes") &&
                     (!modelFields.Add(key) || type != (key == "m_segments" ? "NetInfo+Segment[]" : "NetInfo+Node[]")))
                     summary["resourceReferencesPartial"] = true;
+                if (owner == "PropInfo" && key == "m_lodObject" && type != "UnityEngine.GameObject")
+                    summary["resourceReferencesPartial"] = true;
+                if (owner == "CustomAssetMetaData" && (key == "type" || type == "CustomAssetMetaData+Type") &&
+                    (key != "type" || type != "CustomAssetMetaData+Type" || summary.ContainsKey("assetType")))
+                    summary["resourceReferencesPartial"] = true;
                 if (owner == "CustomAssetMetaData" && key == "assetRef" &&
                     (!canonical || type != "ColossalFramework.Packaging.Package+Asset" || summary.ContainsKey(key)))
                     summary["resourceReferencesPartial"] = true;
@@ -207,6 +212,8 @@ internal static class Native
                     if (link && value.Length != 32) summary["linkIssue"] = "Invalid userDataRef length";
                     if (link && value.Length == 32) summary[key] = value;
                     else if (assetRef || key == "templateName") summary[key] = Reader.Clip(value, 256);
+                    if (owner == "PropInfo" && key == "m_lodObject" && type == "UnityEngine.GameObject")
+                        Capture(summary, "lodObject", key, value);
                     if (type == "NetInfo" && owner.EndsWith("AI", StringComparison.Ordinal) &&
                         key is "m_elevatedInfo" or "m_bridgeInfo" or "m_slopeInfo" or "m_tunnelInfo")
                         Capture(summary, "elevation", key, value);
@@ -326,7 +333,8 @@ internal static class Native
                 case "ColossalFramework.UI.UITextureAtlas": Atlas(name, root); break;
                 case "UnityEngine.Mesh":
                     info["vertices"] = ArrayOf(12);
-                    foreach (int stride in new[] { 16, 8, 12, 16, 32, 64 }) ArrayOf(stride);
+                    info["colors"] = ArrayOf(16);
+                    foreach (int stride in new[] { 8, 12, 16, 32, 64 }) ArrayOf(stride);
                     int subMeshes = r.Count(4);
                     info["subMeshes"] = subMeshes;
                     for (int i = 0; i < subMeshes; i++) ArrayOf(4);
@@ -342,7 +350,7 @@ internal static class Native
                         if (kind is 0 or 1) r.Skip(16);
                         else if (kind == 2) r.Skip(4);
                         else if (kind == 3)
-                            Capture(info, "texture", property, r.Bool() ? "" : r.Str(4096));
+                            Capture(info, "texture", property, r.Bool() ? null : r.Str(4096));
                         else throw new InvalidDataException("Unknown material property");
                     }
                     break;

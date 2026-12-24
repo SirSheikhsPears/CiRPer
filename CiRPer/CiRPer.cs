@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -45,12 +46,13 @@ internal sealed class CiRPer : Form
         BorderStyle = BorderStyle.FixedSingle, BackColor = Surface, ForeColor = Primary };
     private readonly Label status = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
         AutoEllipsis = true, UseMnemonic = false };
-    private readonly Label counter = new() { AutoSize = true, ForeColor = Secondary, Margin = new Padding(6, 8, 0, 0) };
+    private readonly Label counter = new() { AutoSize = true, ForeColor = Secondary, Margin = new Padding(6, 3, 0, 0) };
     private readonly Button open = ActionButton("Open CRP", Headings);
     private readonly Button export = ActionButton("Export Selected to ZIP", Teal);
     private readonly FlowLayoutPanel tools = new() { Dock = DockStyle.Fill, WrapContents = false, AutoScroll = true };
-    private readonly HashSet<Resource> selected = new();
-    private List<Resource> shown = new();
+    private readonly HashSet<Resource> selected = new(), manual = new(), excluded = new(), linked = new();
+    private readonly HashSet<int> expandable = new(), expanded = new();
+    private List<Resource> matches = new(), shown = new();
     private Package package;
     private bool busy;
 
@@ -79,6 +81,14 @@ internal sealed class CiRPer : Form
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("uxtheme.dll", ExactSpelling = true)]
     private static extern int SetWindowThemeAttribute(IntPtr hwnd, int attribute, [In] uint[] options, int size);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SHDefExtractIconW(string file, int index, uint flags, out IntPtr large, IntPtr small, uint size);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool DestroyIcon(IntPtr icon);
 
     protected override void OnHandleCreated(EventArgs e)
     {
@@ -110,7 +120,7 @@ internal sealed class CiRPer : Form
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14, 8, 14, 8),
             ColumnCount = 1, RowCount = 5 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        foreach (int height in new[] { 48, 84, 55, 0, 32 })
+        foreach (int height in new[] { 80, 84, 55, 0, 32 })
             layout.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
         var title = new TableLayoutPanel { ColumnCount = 3, RowCount = 1, Dock = DockStyle.Fill,
             Margin = new Padding(3, 0, 3, 0) };
@@ -120,25 +130,67 @@ internal sealed class CiRPer : Form
         title.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         const string subtitle = "— Cities: Skylines CRP inspector & extractor";
         var brand = new Panel { Dock = DockStyle.Fill, Margin = new Padding(3, 0, 3, 0),
-            Font = new Font(Font.FontFamily, 17, FontStyle.Bold),
             AccessibleRole = AccessibleRole.StaticText, AccessibleName = Text + " " + subtitle };
+
+        // Place both outlines on baseline zero. Size by visible bounds, not point size.
+        GraphicsPath Outline(string text, FontStyle style)
+        {
+            using var format = StringFormat.GenericTypographic;
+            var family = Font.FontFamily;
+            var path = new GraphicsPath();
+            path.AddString(text, family, (int)style, family.GetEmHeight(style),
+                new PointF(0, -family.GetCellAscent(style)), format);
+            return path;
+        }
+        var word = Outline(Text, FontStyle.Bold);
+        var caption = Outline(subtitle, FontStyle.Regular);
+        var a = word.GetBounds();
+        var b = caption.GetBounds();
+        Icon logo = null;
+        uint frame = 0;
+        brand.Disposed += (_, _) => { logo?.Dispose(); word.Dispose(); caption.Dispose(); };
+        brand.Resize += (_, _) => brand.Invalidate();
         brand.Paint += (_, e) =>
         {
             var g = e.Graphics;
             float scale = g.DpiY / 96f;
-            int side = (int)Math.Round(42 * scale);
-            g.DrawIcon(Icon, new Rectangle(0, 0, side, side));
-
-            // Both text runs share the baseline at the bottom of the icon.
-            float TextTop(Font f) => side - f.GetHeight(g) * f.FontFamily.GetCellAscent(f.Style)
-                / f.FontFamily.GetLineSpacing(f.Style);
-            using var format = StringFormat.GenericTypographic;
-            using var nameBrush = new SolidBrush(Primary);
-            using var subtitleBrush = new SolidBrush(Secondary);
-            float x = side + 9 * scale;
-            g.DrawString(Text, brand.Font, nameBrush, x, TextTop(brand.Font), format);
-            x += g.MeasureString(Text, brand.Font, PointF.Empty, format).Width + 5 * scale;
-            g.DrawString(subtitle, Font, subtitleBrush, x, TextTop(Font), format);
+            int side = (int)Math.Round(64 * scale);
+            uint size = side <= 64 ? 64u : side <= 128 ? 128u : 256u;
+            if (frame != size)
+            {
+                logo?.Dispose();
+                if (SHDefExtractIconW(Application.ExecutablePath, 0, 0, out var h, IntPtr.Zero, size) == 0 && h != IntPtr.Zero)
+                {
+                    try
+                    {
+                        using var image = System.Drawing.Icon.FromHandle(h);
+                        logo = (Icon)image.Clone();
+                    }
+                    finally { DestroyIcon(h); }
+                }
+                else logo = (Icon)Icon.Clone();
+                frame = size;
+            }
+            g.DrawIcon(logo, new Rectangle(0, 0, side, side));
+            float gap = 12 * scale;
+            float width = brand.ClientSize.Width - side - 2 * gap - 1;
+            if (width <= 0) return;
+            float fit = Math.Min(1f, width / (side * a.Width / a.Height + side * 0.5f * b.Width / b.Height));
+            var state = g.Save();
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float x = side + gap;
+            void Draw(GraphicsPath path, RectangleF bounds, float height, Color color)
+            {
+                float k = fit * height / bounds.Height;
+                using var transform = new Matrix(k, 0, 0, k, x - k * bounds.Left, side);
+                using var brush = new SolidBrush(color);
+                g.Transform = transform;
+                g.FillPath(brush, path);
+                x += k * bounds.Width + gap;
+            }
+            Draw(word, a, side, Color.FromArgb(198, 198, 198));
+            Draw(caption, b, side * 0.5f, Secondary);
+            g.Restore(state);
         };
         title.Controls.Add(brand, 0, 0);
         open.Anchor = export.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
@@ -147,7 +199,8 @@ internal sealed class CiRPer : Form
         title.Controls.Add(export, 2, 0);
         layout.Controls.Add(title, 0, 0);
         header.AccessibleName = "Package information";
-        header.Text = "Drop a local CRP file here or use Open CRP. Inspection does not run the game or asset code.\r\n" +
+        const string prompt = "Drop a local CRP file here or use the Open CRP button.";
+        header.Text = prompt + "\nInspection does not run the game or asset code. " +
             "Click a name to see details. Use the checkboxes or the Space key to select resources for export.";
         header.AllowDrop = true;
         string DropPath(DragEventArgs e)
@@ -208,9 +261,20 @@ internal sealed class CiRPer : Form
         FormClosing += (_, e) => { if (busy && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
         filter.SelectedIndexChanged += (_, _) => ShowRows();
         search.TextChanged += (_, _) => ShowRows();
-        all.Click += (_, _) => { selected.UnionWith(shown.Where(x => x.CanExport)); UpdateCount(); };
-        none.Click += (_, _) => { selected.Clear(); UpdateCount(); };
+        all.Click += (_, _) =>
+        {
+            foreach (var item in matches.Where(x => x.CanExport))
+            {
+                manual.Add(item);
+                excluded.Remove(item);
+            }
+            RebuildSelection();
+        };
+        none.Click += (_, _) => { ClearSelection(); UpdateCount(); Describe(); };
         ResumeLayout(true);
+        header.Select(0, prompt.Length);
+        using (var large = new Font(Font.FontFamily, 19f)) header.SelectionFont = large;
+        header.Select(0, 0);
         UpdateCount();
         Message("Offline   ·   Read-only CRP inspection   ·   Maximum file size 256 MiB");
     }
@@ -237,10 +301,10 @@ internal sealed class CiRPer : Form
         grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = Primary;
         grid.ColumnHeadersHeight = 32;
         grid.RowTemplate.Height = 27;
-        grid.DefaultCellStyle.SelectionBackColor = Teal;
+        grid.DefaultCellStyle.SelectionBackColor = ColorTranslator.FromHtml("#053330");
         grid.DefaultCellStyle.SelectionForeColor = Primary;
         grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "ZIP", Width = 44, ThreeState = false, FlatStyle = FlatStyle.Flat });
-        foreach (var column in new[] { ("Name", 220), ("Type", 120), ("Used by", 240), ("Bytes", 105) })
+        foreach (var column in new[] { ("Name", 220), ("Type", 158), ("Used by", 240), ("Bytes", 105) })
             grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = column.Item1, Width = column.Item2,
                 SortMode = DataGridViewColumnSortMode.NotSortable });
         grid.Columns[1].AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
@@ -253,8 +317,9 @@ internal sealed class CiRPer : Form
             e.Value = e.ColumnIndex switch
             {
                 0 => selected.Contains(row),
-                1 => Clean(package.DisplayName(row)),
-                2 => (HasIssue(row) ? "! " : "") + LabelOf(row),
+                1 => Prefix(row) + Clean(package.DisplayName(row)),
+                2 => (HasIssue(row) || row.PE?.Code is { Calls: > 0 } or { Incomplete: true }
+                    ? "! " : "") + TableType(row),
                 3 => Clean(package.UsedBy(row)),
                 4 => row.CanExport ? row.Size.ToString("N0") : "—",
                 _ => null
@@ -269,10 +334,32 @@ internal sealed class CiRPer : Form
             e.CellStyle.SelectionForeColor = ink;
             e.CellStyle.BackColor = row.Layer == "record" ? Surface : Canvas;
         };
+        grid.CellPainting += (_, e) =>
+        {
+            if (e.RowIndex < 0 || e.ColumnIndex != 0) return;
+            var cell = e.CellBounds;
+            int size = Math.Min((int)Math.Round(18 * e.Graphics.DpiY / 96f), Math.Min(cell.Width, cell.Height) - 4);
+            if (size < 4) return;
+            var box = new Rectangle(cell.X + (cell.Width - size) / 2, cell.Y + (cell.Height - size) / 2, size, size);
+            e.Paint(e.ClipBounds, e.PaintParts & ~DataGridViewPaintParts.ContentForeground);
+            if ((e.State & DataGridViewElementStates.Selected) != 0)
+                using (var mark = new SolidBrush(Primary)) e.Graphics.FillRectangle(mark, cell.X, cell.Y, 3, cell.Height - 1);
+            if (e.Value is true)
+                ControlPaint.DrawMenuGlyph(e.Graphics, box, MenuGlyph.Checkmark, Canvas, Primary);
+            else
+                ControlPaint.DrawBorder(e.Graphics, box, Primary, ButtonBorderStyle.Solid);
+            e.Handled = true;
+        };
         grid.CurrentCellChanged += (_, _) => Describe();
         grid.CellMouseClick += (_, e) =>
         {
-            if (e.ColumnIndex == 0 && e.Button == MouseButtons.Left) Toggle(e.RowIndex);
+            if (busy || e.Button != MouseButtons.Left || e.RowIndex < 0 || e.RowIndex >= shown.Count) return;
+            if (e.ColumnIndex == 0) Toggle(e.RowIndex);
+            if (e.ColumnIndex != 1 || e.X < 0 || e.X >= 26 * grid.DeviceDpi / 96) return;
+            var row = shown[e.RowIndex];
+            if (row.Layer != "record" || row.Index is not int id || !expandable.Contains(id)) return;
+            if (!expanded.Remove(id)) expanded.Add(id);
+            ShowRows(row);
         };
         grid.KeyDown += (_, e) =>
         {
@@ -298,6 +385,23 @@ internal sealed class CiRPer : Form
         "Assembly" => "Assembly (index)", _ => Clean(r.Kind)
     };
 
+    private string Prefix(Resource r)
+    {
+        if (r.Index is not int id) return "";
+        if (r.Layer != "record") return "    ↳ ";
+        if (!expandable.Contains(id)) return "";
+        return expanded.Contains(id) ? "↳ − " : "↳ + ";
+    }
+
+    private string TableType(Resource r) => r.Layer switch
+    {
+        "record" when r.Kind == "ColossalFramework.Importers.Image" => "Image (serialized)",
+        "record" when r.Kind is "Mesh" or "Material" or "Texture2D" => LabelOf(r) + " (serialized)",
+        "file" when r.Kind is "DDS" or "PNG" or "JPEG" or "GIF" or "BMP" or "WEBP" =>
+            r.Kind + " (image)" + (!r.CanExport ? " · No valid range" : package.ImageSuffix(r) == null ? " · BIN only" : ""),
+        _ => LabelOf(r)
+    };
+
     private void Message(string value, bool error = false)
     {
         status.ForeColor = error ? Warning : Secondary;
@@ -310,9 +414,31 @@ internal sealed class CiRPer : Form
         open.Enabled = grid.Enabled = !busy;
         export.Enabled = selected.Count > 0 && !busy;
         int hidden = selected.Count == 0 ? 0 : selected.Count - shown.Count(selected.Contains);
-        counter.Text = $"Results  {shown.Count:N0}     ZIP  {selected.Count:N0}" +
-            (hidden == 0 ? "" : $"  ({hidden:N0} hidden)");
+        counter.Text = $"Results  {matches.Count:N0}     Selected resources  {selected.Count:N0}" +
+            (hidden == 0 ? "" : $"  ({hidden:N0} hidden)") +
+            $"\nDDS linked to selected meshes  {linked.Count:N0}     Select All includes collapsed results.";
         grid.Invalidate();
+    }
+
+    private void ClearSelection()
+    {
+        manual.Clear();
+        excluded.Clear();
+        selected.Clear();
+        linked.Clear();
+    }
+
+    private void RebuildSelection()
+    {
+        selected.Clear();
+        selected.UnionWith(manual);
+        linked.Clear();
+        foreach (var mesh in manual.Where(r => r.Type == 4))
+            foreach (var link in package.LinkedDds(mesh))
+                if (!excluded.Contains(link.Image)) linked.Add(link.Image);
+        selected.UnionWith(linked);
+        UpdateCount();
+        Describe();
     }
 
     private void Toggle(int i)
@@ -320,11 +446,20 @@ internal sealed class CiRPer : Form
         if (busy || i < 0 || i >= shown.Count) return;
         var item = shown[i];
         if (!item.CanExport) { Message("No valid byte range to export.", true); return; }
-        if (!selected.Remove(item)) selected.Add(item);
-        UpdateCount();
+        if (selected.Contains(item))
+        {
+            manual.Remove(item);
+            if (item.Layer == "file" && item.Kind == "DDS") excluded.Add(item);
+        }
+        else
+        {
+            manual.Add(item);
+            excluded.Remove(item);
+        }
+        RebuildSelection();
     }
 
-    private void ShowRows()
+    private void ShowRows(Resource anchor = null)
     {
         if (package == null) return;
         string query = search.Text.Trim();
@@ -345,14 +480,34 @@ internal sealed class CiRPer : Form
             "PE / .NET" => r.PE != null,
             _ => true
         };
+        int top = anchor == null ? -1 : grid.FirstDisplayedScrollingRowIndex;
         grid.RowCount = 0;
-        shown = package.Rows.Where(r => Include(r) && (query.Length == 0 || Match(package.DisplayName(r)) ||
+        matches = package.Rows.Where(r => Include(r) && (query.Length == 0 || Match(package.DisplayName(r)) ||
             Match(package.UsedBy(r)) || package.RelationshipDetails(r, false).Any(Match) || Match(r.Name) || Match(r.Kind) ||
-            Match(LabelOf(r)) || Match(r.Sha256) || Match(r.PE?.Mvid) || Match(r.PE?.ModuleName) ||
+            Match(TableType(r)) || Match(r.Sha256) || Match(r.PE?.Mvid) || Match(r.PE?.ModuleName) ||
             Match(r.Value("stored")) || Match(r.Value("context")) || Match(r.Value("path")) ||
             Match(r.Value("key")) || (r.Value("roadBuilderNames") == "True" && Match("Road Builder")))).ToList();
+        // Keep direct search hits and safety filters flat, even when their parent is absent.
+        shown = matches;
+        expandable.Clear();
+        if (query.Length == 0 && filter.SelectedItem is "All" or "Textures" or "Metadata")
+        {
+            int? parent = null;
+            shown = new List<Resource>(matches);
+            shown.RemoveAll(r =>
+            {
+                if (r.Layer == "record") { parent = r.Index; return false; }
+                if (!parent.HasValue || r.Index != parent) return false;
+                expandable.Add(parent.Value);
+                return !expanded.Contains(parent.Value);
+            });
+        }
         grid.RowCount = shown.Count;
-        if (shown.Count > 0) grid.CurrentCell = grid[1, 0];
+        if (shown.Count > 0)
+        {
+            grid.CurrentCell = grid[1, anchor == null ? 0 : Math.Max(0, shown.IndexOf(anchor))];
+            if (top >= 0 && top < shown.Count) grid.FirstDisplayedScrollingRowIndex = top;
+        }
         Describe();
         UpdateCount();
     }
@@ -360,22 +515,22 @@ internal sealed class CiRPer : Form
     private Resource RecordOf(Resource r) => r.Index.HasValue ? package?.Records[r.Index.Value] : null;
 
     // Preserve the existing issue counter and warning marker.
-    private bool HasIssue(Resource r) => HasRedIssue(r) ||
+    private bool HasIssue(Resource r) => HasRedIssue(r) || r.Info.ContainsKey("scan") ||
         r.Value("classification") == "Unresolved content" || r.Kind == "UNRESOLVED";
 
     private bool HasRedIssue(Resource r)
     {
         var record = RecordOf(r);
         return r.Error != null || r.Warning != null || r.Info.ContainsKey("warning") ||
-            r.Info.ContainsKey("linkIssue") || r.Info.ContainsKey("partialPE") || r.Info.ContainsKey("scan") ||
+            r.Info.ContainsKey("linkIssue") || r.Info.ContainsKey("partialPE") ||
             r.Value("classification") is "Unexpected executable content" or "Invalid structure" ||
             r.Kind == "PE_CLI" || record?.Error != null || record?.Warning != null ||
             record?.Info.ContainsKey("linkIssue") == true;
     }
 
-    private Color AssessmentColor(Resource r) => HasRedIssue(r) ? Warning :
-        (r.Value("classification") is "Standalone assembly" or "Contains PE" or "Uninspected content" or "Unresolved content" ||
-            r.Kind == "UNRESOLVED") ? Attention : Normal;
+    private Color AssessmentColor(Resource r) => HasRedIssue(r) || r.PE?.Code is { Calls: > 0 } ? Warning :
+        (r.PE != null || r.Value("classification") is "Standalone assembly" or "Contains PE" or "Uninspected content" or "Unresolved content" ||
+            r.Kind == "UNRESOLVED" || r.Value("content") != null || r.Info.ContainsKey("scan")) ? Attention : Normal;
 
     private void Describe()
     {
@@ -401,17 +556,35 @@ internal sealed class CiRPer : Form
                 "UNKNOWN" or "UNRESOLVED" => "Unknown data",
                 "Data" => "Raw binary", "NRBF" => "Metadata block", _ => LabelOf(r)
             };
+        string heading = category switch
+        {
+            "Executable metadata" => "Code in asset metadata",
+            "Unexpected executable content" => "Unidentified executable file",
+            "Standalone assembly" => "Separate .NET assembly",
+            "Invalid structure" => "Invalid resource structure",
+            "Unresolved content" => "Unidentified content",
+            "Uninspected content" => "Contents not fully inspected",
+            "Contains PE" => "Contains executable code",
+            "Asset metadata" => "Asset metadata",
+            _ when r.Value("content") != null => "Unidentified content",
+            _ => "Standard resource"
+        };
         string explanation = category switch
         {
             "Executable metadata" => "Executable data was found inside a confirmed asset metadata value. This identifies its location only.",
-            "Unexpected executable content" => "No asset metadata context was confirmed. This does not mean the code is malicious. Review it further.",
-            "Standalone assembly" => "A .NET assembly occupies the entire assembly record. Its behavior has not been checked.",
+            "Unexpected executable content" => "An executable file was found inside this CRP, but CiRPer could not establish its relationship to the asset or its metadata.",
+            "Standalone assembly" => "A .NET assembly occupies the entire assembly record. Its location does not establish safety.",
             "Invalid structure" => "The record failed a range or integrity check. See the error below.",
             "Unresolved content" => "The content or its context could not be fully resolved. Check the details below.",
             "Uninspected content" => "Inspection was incomplete. Some content may remain unidentified.",
-            "Contains PE" => "This resource contains executable data. Select the individual image to check its context.",
+            "Contains PE" => "This resource contains executable data. Use PE / .NET to inspect each file.",
             "Asset metadata" => "Asset metadata was identified. This does not rule out scripts or other code.",
-            _ => r.Value("content") ?? "The resource is listed by its format or package type. Its behavior has not been assessed."
+            _ => r.Value("content") ?? (r.Layer == "file" ? "This file is stored inside a larger block. Export it separately to keep just its bytes." :
+                r.Kind == "Texture2D" ? "This BIN includes the full texture record and its settings." :
+                r.Kind == "Mesh" ? "This record stores model geometry, including vertices and triangles." :
+                r.Kind == "ColossalFramework.Importers.Image" ? "This BIN includes the full serialized image record." :
+                r.Kind == "Material" ? "This record describes a shader, its settings and any texture references." :
+                "CiRPer lists this resource by its format or package type.")
         };
 
         using var title = new Font(Font.FontFamily, 12, FontStyle.Bold);
@@ -441,16 +614,63 @@ internal sealed class CiRPer : Form
 
         string name = Clean(package.DisplayName(r));
         Put((name.Length > 42 ? Reader.Clip(name, 42) + "…" : name) + "\n", Primary, title);
-        Put(Clean(type) + "\n", Secondary);
+        string displayType = pe == null ? TableType(r) : type;
+        Put(displayType + (r.CanExport ? $"   ·   {r.Size:N0} B" : "") + "\n", Secondary);
+        if (r.Type == 4)
+        {
+            Section("Linked textures");
+            Put("Selecting a mesh includes all its uses, including DETAIL and LOD. Uncheck any DDS you want to leave out. " +
+                "In ZIP means selected for the next export.\n", Secondary);
+            foreach (string link in package.LinkedTextures(r, selected, excluded)) Put(Clean(link) + "\n", Primary);
+        }
         Section("Assessment");
-        Put(Clean(category ?? "Resource information") + "\n", AssessmentColor(r), bold);
+        Put(heading + "\n", AssessmentColor(r), bold);
+        if (pe?.Code is CodeInspection inspection)
+            Put(Clean(inspection.Summary) + "\n", inspection.Calls > 0 ? Warning : inspection.Incomplete ? Attention : Primary, bold);
         Put("\n", Primary, gap);
         text.Append(Clean(explanation)).Append('\n');
+        if (category == "Unexpected executable content")
+            text.Append("Further inspection recommended.\nThis does not necessarily mean that the file is malicious.\n");
+        string reason = r.Error ?? record?.Error ?? r.Warning ?? r.Value("warning") ?? record?.Warning ??
+            r.Value("linkIssue") ?? record?.Value("linkIssue") ?? r.Value("scan") ?? r.Value("review");
+        if (reason != null) Put(Clean(reason) + "\n", AssessmentColor(r));
         if (r.Value("assessment") is string safety)
         {
             Put("\n", Primary, gap);
             Put(Clean(safety) + "\n", Warning, bold);
         }
+
+        if (pe != null)
+        {
+            Section("Code inspection");
+            if (pe.Code is CodeInspection code)
+            {
+                Put(Clean(code.Coverage) + "\n", Secondary);
+                foreach (string line in code.Details) Put(Clean(line) + "\n", Primary);
+            }
+            else if (pe.Kind == "NATIVE_PE")
+                Put("Native executable. .NET code inspection does not apply.\n", Secondary);
+            else Put("Code inspection incomplete. CLI metadata could not be resolved.\n", Attention);
+        }
+
+        if (r.Layer == "record" && r.Type == 3 && r.Index is int id)
+        {
+            string hint = package.TextureImage(r) is not Resource image ? "No separate image confirmed." :
+                !image.CanExport ? "The image has no valid byte range." :
+                !expandable.Contains(id) ? "Clear Search and use Files to select the image separately." :
+                expanded.Contains(id) ? "Select the image row below for the image alone." :
+                "Use the arrow to reveal the separate image row.";
+            Put(hint + "\n", Secondary);
+        }
+
+        Section("Resource information");
+        Line("Resource", r.Layer == "record" ? "Package record" : r.Layer == "file" ? "Embedded file" : type);
+        Line("Format", displayType);
+        string output = package.ImageSuffix(r) is string suffix ? $"Original {suffix}" :
+            "Original bytes (.bin)";
+        if (r.Layer == "record" && r.Type is 2 or 4 && !r.NeedsReview)
+            output += r.Type == 4 ? " + optional OBJ if supported" : " + optional JSON if supported";
+        Line("ZIP output", r.CanExport ? output : "No valid byte range");
 
         var relationships = package.RelationshipDetails(r).ToArray();
         if (relationships.Length > 0)
@@ -556,43 +776,72 @@ internal sealed class CiRPer : Form
             var next = await Task.Run(() => Package.Open(path));
             package = null;
             grid.RowCount = 0;
+            matches.Clear();
             shown.Clear();
-            selected.Clear();
+            expanded.Clear();
+            ClearSelection();
             search.Clear();
             filter.SelectedItem = "All";
             package = next;
-            int images = 0, issues = 0;
+            int images = 0, issues = 0, findings = 0, calls = 0, partial = 0, operations = 0;
             foreach (var row in next.Rows)
             {
                 if (row.PE == null) continue;
                 images++;
                 if (HasIssue(row)) issues++;
+                if (row.PE.Code is CodeInspection code)
+                {
+                    if (code.Calls > 0) findings++;
+                    calls += code.Calls;
+                    operations |= code.Operations;
+                    if (code.Incomplete) partial++;
+                }
+                else if (row.PE.Kind != "NATIVE_PE") partial++;
             }
-            string summary = $"{images} executable image{(images == 1 ? "" : "s")} detected   ·   " +
-                $"{issues} require{(issues == 1 ? "s" : "")} additional structural or contextual review";
             string warnings = string.Join("   ", next.Warnings.Select(Clean));
+            bool invalid = next.Records.Any(r => r.Error != null);
+            bool incomplete = warnings.Length > 0 || next.Rows.Any(r => r.Info.ContainsKey("scan") ||
+                r.Value("classification") is "Unresolved content" or "Uninspected content" ||
+                (r.PE == null && (HasIssue(r) || r.Kind == "UNKNOWN" ||
+                    r.Value("content") != null || r.Info.ContainsKey("review"))));
+            string summary = images == 0 ? "No executable files detected." :
+                $"Executable files: {images}   ·   Structure or context issues: {issues}   ·   Code safety: Not verified\n" +
+                $".NET assemblies with findings: {findings}   ·   Matching call sites: {calls}   ·   Incomplete analyses: {partial}";
+            if (operations != 0) summary += "\nOperations found · " + CodeInspection.Describe(operations);
+            string guidance = "";
+            if (invalid || incomplete)
+            {
+                guidance = "Clear Search. " + (next.Rows.Any(r => r.NeedsReview) ? "See Needs review. " : "") +
+                    (next.Rows.Any(r => r.Type == 50 && !r.NeedsReview && r.Value("content") != null)
+                        ? "See All for unverified Text records." : "Check All for other details.");
+                summary += (invalid ? " Range or integrity check failed. " : " Inspection incomplete. ") + guidance;
+            }
             string prefix = $"{Clean(next.FileName)}   ·   CRAP v{next.Version}   ·   {next.Size:N0} B   ·   Data at {next.DataStart}   ·   MD5 {next.Matched}/{next.Records.Count}\n" +
                 $"Package  {Clean(next.Name)}   ·   Version {next.PackageVersion}   ·   Main asset  {Clean(next.Main)}\n" +
                 "SHA-256  " + next.Sha256 + "\n";
-            header.Text = prefix + summary + (warnings.Length == 0 ? "" : "\n" + warnings);
+            header.Text = summary + "\n" + prefix + warnings;
             header.SelectAll();
+            header.SelectionFont = Font;
             header.SelectionColor = Primary;
-            header.Select(prefix.Length, summary.Length);
-            header.SelectionColor = images > 0 ? Warning :
-                (warnings.Length > 0 || next.Rows.Any(r => r.NeedsReview || HasIssue(r))) ? Attention : Normal;
+            header.Select(0, summary.Length);
+            header.SelectionColor = images > 0 || invalid ? Warning : incomplete ? Attention : Normal;
             if (warnings.Length > 0)
             {
                 header.Select(prefix.Length + summary.Length + 1, warnings.Length);
-                header.SelectionColor = Warning;
+                header.SelectionColor = invalid ? Warning : Attention;
             }
             header.Select(0, 0);
             header.ScrollToCaret();
             ShowRows();
             if (images > 0)
-                Message("Executable content requires review. Code safety has not been verified.   " + warnings, true);
-            else if (warnings.Length > 0) Message(warnings, true);
-            else if (next.Rows.Any(HasIssue)) Message("Some resources need further inspection. See Needs review.", true);
-            else Message("Select All selects visible rows. ZIP includes hidden selections. Deselect All clears all selections.");
+                Message("Executable content requires review. Code safety has not been verified.   " +
+                    $"Assemblies with findings: {findings}   ·   Matching calls: {calls}   ·   Incomplete analyses: {partial}   " + warnings, true);
+            else if (invalid || incomplete)
+            {
+                Message(guidance + " " + warnings);
+                status.ForeColor = invalid ? Warning : Attention;
+            }
+            else Message("ZIP includes hidden selections. Deselect All clears all selections.");
         }
         catch (Exception e) { Message("Could not open CRP. " + e.Message, true); }
         finally { busy = false; UpdateCount(); }
@@ -600,20 +849,27 @@ internal sealed class CiRPer : Form
 
     private async Task SaveZip()
     {
-        using var dialog = new SaveFileDialog { Filter = "ZIP archive (*.zip)|*.zip", DefaultExt = "zip",
+        using var dialog = new SaveFileDialog { DefaultExt = "zip",
+            Filter = "Original resources (*.zip)|*.zip|Originals plus OBJ and material JSON (*.zip)|*.zip",
             FileName = "CRP-resources.zip", RestoreDirectory = true, OverwritePrompt = false, DereferenceLinks = false };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         string path = dialog.FileName;
+        bool models = dialog.FilterIndex == 2;
         var chosen = package.Rows.Where(selected.Contains).ToArray();
         busy = true;
         UpdateCount();
         Message("Checking the source and writing the ZIP archive…");
         try
         {
-            await Task.Run(() => package.Export(path, chosen));
-            Message($"Exported {chosen.Length} resources and the manifest.  {path}");
+            var result = await Task.Run(() => package.Export(path, chosen, models));
+            string extra = models ? $" Generated {result.Generated} files. Skipped {result.Skipped} conversions." : "";
+            string guide = chosen.Any(r => r.Type == 4) ? " and README.txt" : "";
+            Message($"Exported {chosen.Length} resources, manifest.json{guide}.{extra}  {path}", result.Skipped > 0);
         }
-        catch (Exception e) { Message("Export failed. Choose a new ZIP filename. " + e.Message, true); }
+        catch (Exception e)
+        {
+            Message("ZIP not completed. " + e.Message + " An empty or partial file may remain. Choose a new filename.", true);
+        }
         finally { busy = false; UpdateCount(); }
     }
 }

@@ -18,6 +18,7 @@ internal sealed class PeImage
     public string Version { get; private set; }
     public string Mvid { get; private set; }
     public string[] References { get; private set; } = Array.Empty<string>();
+    internal CodeInspection Code { get; private set; }
     public string Warning { get; private set; }
 
     // Offsets below are relative to the candidate. Keep arithmetic in Int64
@@ -219,6 +220,8 @@ internal sealed class PeImage
             image.Version = VersionAt(offsets[32] + 4);
             image.Mvid = new Guid(mvid).ToString("D");
             image.References = references;
+            image.Code = CodeInspection.Inspect(bytes, start, name, rows, widths, offsets, str, blob,
+                streams, Map, (U32(cor + 16) & 1) != 0);
             // Optional original filename. It must never become an export path.
             if (ReadIndex(offsets[0] + 2, str) != 0)
                 image.ModuleName = NameAt(offsets[0] + 2);

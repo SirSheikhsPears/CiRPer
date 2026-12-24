@@ -164,9 +164,25 @@ internal sealed partial class Package
                 var value = parent ?? block;
                 block.Info["valueRange"] = $"[{value.Offset}, {value.End})";
             }
+            bool adaptive = Version >= 3 && parent == null && block != whole &&
+                block.Name == "AdvancedRoadEditor_NetInfoExt" && owner.Value("dictionary") == "m_AssetData";
+            if (adaptive && (block.Kind != "NRBF" || owner.Error != null || owner.Warning != null ||
+                owner.Info.ContainsKey("linkIssue")))
+            {
+                relationshipPartial = true;
+                adaptive = false;
+            }
             if (block.Kind == "NRBF" && parent == null)
             {
-                var arrays = Nrbf.Inspect(new Reader(data, block.Offset, block.Size), out var summary, out var warning);
+                bool Track(string variant, int index, string mesh, string material, string lodMesh, string lodMaterial)
+                {
+                    if (tracks.Count >= 4096) return false;
+                    tracks.Add((owner, variant, index, mesh, material, lodMesh, lodMaterial));
+                    return true;
+                }
+                var arrays = Nrbf.Inspect(new Reader(data, block.Offset, block.Size), out var summary, out var warning,
+                    adaptive ? Track : null, out bool complete);
+                if (adaptive && (!complete || warning != null)) relationshipPartial = true;
                 block.Layer = "metadata";
                 block.Info["summary"] = summary;
                 block.Warning = warning;

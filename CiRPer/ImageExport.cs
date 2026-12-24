@@ -1,0 +1,342 @@
+﻿using System;
+
+namespace CrpInspector;
+
+internal sealed partial class Package
+{
+    // Signature already checked the magic and minimum header. Check framing, not decoded pixels.
+    private bool CompleteImage(Resource r, out string format)
+    {
+        format = null;
+        int n = r.Size;
+        int B(int i) => data[r.Offset + i];
+        int LE16(int i) => BitConverter.ToUInt16(data, r.Offset + i);
+        int LE32(int i) => BitConverter.ToInt32(data, r.Offset + i);
+        int BE16(int i) => B(i) << 8 | B(i + 1);
+        int BE32(int i) => BE16(i) << 16 | BE16(i + 2);
+
+        if (r.Kind == "DDS")
+        {
+            int w = LE32(16), h = LE32(12), mips = LE32(28);
+            int block = LE32(84) switch { 0x31545844 => 8, 0x33545844 or 0x35545844 => 16, _ => 0 };
+            if (block == 0 || w <= 0 || h <= 0 || (LE32(8) & 7) != 7 || LE32(24) != 0 || LE32(76) != 32 ||
+                (LE32(80) & ~1) != 4 || (LE32(108) & 0x1000) == 0 || LE32(112) != 0) return false;
+            if ((LE32(8) & 0x20000) == 0)
+            {
+                if (mips is not (0 or 1)) return false;
+                mips = 1;
+            }
+            if (mips is < 1 or > 31) return false;
+            long bytes = 128;
+            for (int level = 0; level < mips; level++)
+            {
+                bytes += ((w + 3L) / 4) * ((h + 3L) / 4) * block;
+                if (bytes > n || (w == 1 && h == 1 && level + 1 < mips)) return false;
+                w = Math.Max(1, w / 2);
+                h = Math.Max(1, h / 2);
+            }
+            format = $"DDS {Latin1.GetString(data, r.Offset + 84, 4)} · {LE32(16)} × {LE32(12)}";
+            return bytes == n;
+        }
+        if (r.Kind == "PNG")
+        {
+            int depth = B(24), color = B(25);
+            if (BE32(16) <= 0 || BE32(20) <= 0 || BE16(26) != 0 || B(28) > 1 ||
+                depth is not (1 or 2 or 4 or 8 or 16) || color is not (0 or 2 or 3 or 4 or 6) ||
+                (color == 3 && depth > 8) || ((color is 2 or 4 or 6) && depth < 8)) return false;
+            format = $"PNG · {BE32(16)} × {BE32(20)}";
+            bool idat = false, ended = false;
+            int compressed = 0, seen = 0, entries = 0;
+            int declaredFrames = 0, frames = 0;
+            for (int p = 8; p <= n - 12;)
+            {
+                int len = BE32(p), type = BE32(p + 4);
+                if (len < 0 || len > n - p - 12) return false;
+                for (int j = p + 4; j < p + 8; j++)
+                    if (B(j) is not (>= 'A' and <= 'Z' or >= 'a' and <= 'z')) return false;
+                if ((B(p + 6) & 32) != 0) return false; // Reserved bit
+                int crcAt = p + 8 + len;
+                uint crc = uint.MaxValue;
+                for (int j = p + 4; j < crcAt; j++)
+                {
+                    crc ^= data[r.Offset + j];
+                    for (int bit = 0; bit < 8; bit++)
+                        crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xEDB88320u : 0u);
+                }
+                if (~crc != unchecked((uint)BE32(crcAt))) return false;
+                if (type == 0x49454E44) // IEND
+                    return compressed >= 8 && len == 0 && crcAt + 4 == n && frames == declaredFrames;
+                if (type == 0x49444154) // IDAT
+                {
+                    if (ended || (color == 3 && entries == 0)) return false;
+                    idat = true;
+                    compressed += len;
+                }
+                else if (type == 0x504C5445) // PLTE
+                {
+                    if (entries != 0 || idat || color is 0 or 4 || len is < 3 or > 768 ||
+                        len % 3 != 0 || (color == 3 && len / 3 > (1 << depth))) return false;
+                    if ((seen & 0x700) != 0) return false; // PLTE must precede bKGD, hIST and tRNS.
+                    entries = len / 3;
+                }
+                else if (p != 8)
+                {
+                    if ((B(p + 4) & 32) == 0) return false; // Duplicate IHDR or unknown critical chunk
+                    if (idat) ended = true;
+                    // PNG Table 7. Track singletons and their positions without allocating chunk names.
+                    var (flag, size) = type switch
+                    {
+                        0x6348524D => (0x01, 32), // cHRM
+                        0x63494350 => (0x02, 4),  // cICP
+                        0x67414D41 => (0x04, 4),  // gAMA
+                        0x69434350 => (0x08, len), // iCCP
+                        0x6D444356 => (0x10, 24), // mDCV
+                        0x634C4C49 => (0x20, 8),  // cLLI
+                        0x73424954 => (0x40, color switch { 0 => 1, 4 => 2, 6 => 4, _ => 3 }), // sBIT
+                        0x73524742 => (0x80, 1),  // sRGB
+                        0x624B4744 => (0x100, color == 3 ? 1 : color is 0 or 4 ? 2 : 6), // bKGD
+                        0x68495354 => (0x200, 2 * entries), // hIST
+                        0x74524E53 => (0x400, color == 3 ? len : color == 0 ? 2 : 6), // tRNS
+                        0x65584966 => (0x800, len), // eXIf
+                        0x70485973 => (0x1000, 9), // pHYs
+                        0x6163544C => (0x2000, 8), // acTL
+                        0x74494D45 => (0x4000, 7), // tIME
+                        _ => (0, len)
+                    };
+                    if (len != size || (seen & flag) != 0 || (entries != 0 && (flag & 0xFF) != 0) ||
+                        (idat && ((flag & 0x3FFF) != 0 || type == 0x73504C54))) return false; // sPLT
+                    if (flag == 0x08) // iCCP
+                    {
+                        int start = p + 8, sep = start;
+                        while (sep < crcAt && B(sep) != 0)
+                        {
+                            int c = B(sep);
+                            if (sep - start == 79 || c is < 32 or (> 126 and < 161) ||
+                                (c == 32 && (sep == start || B(sep - 1) == 32))) return false;
+                            sep++;
+                        }
+                        // Separator, method 0 and a nonempty zlib stream (at least 2 + 3 + 4 bytes).
+                        if (sep == start || crcAt - sep < 11 || B(sep - 1) == 32 || B(sep + 1) != 0) return false;
+                        int cmf = B(sep + 2);
+                        if ((cmf & 15) != 8 || cmf > 0x78 || (B(sep + 3) & 32) != 0 ||
+                            BE16(sep + 2) % 31 != 0) return false;
+                    }
+                    if (flag == 0x100 && color == 3 && B(p + 8) >= entries) return false;
+                    if (flag == 0x200 && entries == 0) return false;
+                    if (flag == 0x400 && (color is 4 or 6 || (color == 3 && (entries == 0 || len > entries)))) return false;
+                    if (flag == 0x2000) // acTL
+                    {
+                        declaredFrames = BE32(p + 8);
+                        if (declaredFrames <= 0) return false;
+                    }
+                    if (type == 0x6663544C) // fcTL
+                    {
+                        if (len != 26 || frames == declaredFrames || (!idat && frames != 0)) return false;
+                        frames++;
+                    }
+                    if (type == 0x66644154 && (!idat || len < 4 || frames == 0)) return false; // fdAT
+                    seen |= flag;
+                }
+                p = crcAt + 4;
+            }
+        }
+        if (r.Kind == "JPEG")
+        {
+            bool scan = false, wideQuant = false;
+            int frame = 0, precision = 0, missing = 0, huffman = 0, p = 2;
+            int nonBaselineDc = 0;
+            var quant = new int[4]; // Offset of each installed DQT definition
+            var component = new (int Order, int Blocks, int Table, int Applied)[256];
+            byte[,] levels = null;
+            while (p < n)
+            {
+                if (B(p++) != 0xFF) return false;
+                while (p < n && B(p) == 0xFF) p++;
+                if (p == n) return false;
+                int marker = B(p++);
+                if (marker == 0xD9) return scan && missing == 0 && p == n;
+                if (p > n - 2) return false;
+                int len = BE16(p);
+                if (len < 2 || len > n - p) return false;
+                int q = p + 2, end = p + len;
+                scan = false;
+                if (marker is 0xC0 or 0xC1 or 0xC2)
+                {
+                    if (frame != 0 || len < 11 || BE16(p + 3) == 0 || BE16(p + 5) == 0) return false;
+                    format = $"JPEG · {BE16(p + 5)} × {BE16(p + 3)}";
+                    frame = marker;
+                    precision = B(q);
+                    if (precision != 8 && (frame == 0xC0 || precision != 12)) return false;
+                    missing = B(p + 7);
+                    if (len != 8 + 3 * missing || (frame == 0xC2 && missing > 4)) return false;
+                    if (frame == 0xC2) levels = new byte[missing, 64];
+                    int order = 0;
+                    for (q = p + 8; q < end; q += 3)
+                    {
+                        int id = B(q), h = B(q + 1) >> 4, v = B(q + 1) & 15, t = B(q + 2);
+                        if (component[id].Order != 0 || h is < 1 or > 4 || v is < 1 or > 4 || t > 3) return false;
+                        component[id] = (++order, h * v, t, 0);
+                    }
+                }
+                else if (marker is 0xDB or 0xC4)
+                {
+                    if (q == end) return false;
+                    while (q < end)
+                    {
+                        int mode = B(q) >> 4, id = B(q++) & 15;
+                        if (mode > 1 || id > 3) return false;
+                        if (marker == 0xDB) // DQT
+                        {
+                            int width = mode + 1;
+                            if (end - q < 64 * width) return false;
+                            if (mode == 1) wideQuant = true;
+                            quant[id] = q;
+                            for (int j = 0; j < 64; j++, q += width)
+                                if ((width == 1 ? B(q) : BE16(q)) == 0) return false;
+                        }
+                        else // DHT
+                        {
+                            if (end - q < 16) return false;
+                            int symbols = 0, slots = 1;
+                            for (int j = 0; j < 16; j++)
+                            {
+                                int count = B(q++);
+                                slots = 2 * slots - count;
+                                if (slots <= 0) return false; // Leave the all-ones code unused.
+                                symbols += count;
+                            }
+                            if (symbols is < 1 or > 256 || symbols > end - q) return false;
+                            if (mode == 0) // DHT may precede SOF. Track the current DC definition per destination.
+                            {
+                                nonBaselineDc &= ~(1 << id);
+                                for (int j = 0; j < symbols; j++)
+                                    if (B(q + j) > 11) nonBaselineDc |= 1 << id;
+                            }
+                            q += symbols;
+                            huffman |= 1 << (4 * mode + id);
+                        }
+                    }
+                }
+                else if (marker == 0xDA)
+                {
+                    if (frame == 0 || len < 8) return false;
+                    int count = B(q++), first = B(end - 3), last = B(end - 2);
+                    int high = B(end - 1) >> 4, low = B(end - 1) & 15;
+                    if (count > 4 || len != 6 + 2 * count) return false;
+                    if (frame != 0xC2)
+                    {
+                        if (first != 0 || last != 63 || high != 0 || low != 0) return false;
+                    }
+                    else if (first > last || last > 63 || (first == 0 ? last != 0 : count != 1) ||
+                        high > 13 || low > 13 || (high != 0 && high != low + 1)) return false;
+                    int previous = 0, blocks = 0;
+                    for (int j = 0; j < count; j++, q += 2)
+                    {
+                        ref var c = ref component[B(q)];
+                        int dc = B(q + 1) >> 4, ac = B(q + 1) & 15;
+                        if (c.Order <= previous || dc > 3 || ac > 3 || (frame == 0xC0 && (dc > 1 || ac > 1))) return false;
+                        previous = c.Order;
+                        blocks += c.Blocks;
+                        if (quant[c.Table] == 0 || (c.Applied != 0 && (frame != 0xC2 || c.Applied != quant[c.Table]))) return false;
+                        c.Applied = quant[c.Table];
+                        if (first == 0 && high == 0)
+                        {
+                            if ((huffman & (1 << dc)) == 0 || (frame == 0xC0 && (nonBaselineDc & (1 << dc)) != 0)) return false;
+                            missing--;
+                        }
+                        if (last > 0 && (huffman & (16 << ac)) == 0) return false;
+                        if (frame != 0xC2) continue;
+                        int index = c.Order - 1;
+                        if (first > 0 && levels[index, 0] == 0) return false;
+                        // Zero means unseen. Otherwise the next refinement must match the preceding Al.
+                        for (int k = first; k <= last; k++)
+                        {
+                            if (levels[index, k] != (high == 0 ? 0 : high + 1)) return false;
+                            levels[index, k] = (byte)(low + 1);
+                        }
+                    }
+                    if (count > 1 && blocks > 10) return false;
+                    scan = true;
+                }
+                else if (marker != 0xFE && marker is not (>= 0xE0 and <= 0xEF) && !(marker == 0xDD && len == 4)) return false;
+                // Tables can occur before SOF. The baseline process only has DC/AC destinations 0 and 1.
+                if ((precision == 8 && wideQuant) || (frame == 0xC0 && (huffman & 0xCC) != 0)) return false;
+                p = end;
+                if (!scan) continue;
+                int start = p;
+                while (p < n - 1)
+                {
+                    if (B(p) != 0xFF) p++;
+                    else if (B(p + 1) is 0 or (>= 0xD0 and <= 0xD7)) p += 2;
+                    else break;
+                }
+                if (start == p) return false;
+            }
+        }
+        if (r.Kind == "GIF")
+        {
+            if (n < 14 || LE16(6) == 0 || LE16(8) == 0) return false;
+            format = $"GIF · {LE16(6)} × {LE16(8)}";
+            int Palette(int flags) => (flags & 128) == 0 ? 0 : 6 << (flags & 7);
+            int global = Palette(B(10)), p = 13 + global;
+            bool frame = false;
+            while (p < n)
+            {
+                int tag = B(p++);
+                if (tag == 0x3B) return frame && p == n;
+                if (tag == 0x2C)
+                {
+                    if (p > n - 9 || LE16(p + 4) == 0 || LE16(p + 6) == 0 ||
+                        LE16(p) + LE16(p + 4) > LE16(6) || LE16(p + 2) + LE16(p + 6) > LE16(8)) return false;
+                    int local = Palette(B(p + 8));
+                    p += 9 + local;
+                    if (global + local == 0 || p > n - 2 || B(p) is < 2 or > 8 || B(p + 1) == 0) return false;
+                    p++;
+                    frame = true;
+                }
+                else if (tag == 0x21)
+                {
+                    if (p > n - 2) return false;
+                    int label = B(p++);
+                    if (label == 0xF9 && (B(p) != 4 || p > n - 6 || B(p + 5) != 0)) return false;
+                    if (label == 0xFF && B(p) != 11) return false;
+                    if (label is not (0xF9 or 0xFF or 0xFE)) return false;
+                }
+                else return false;
+                while (p < n && B(p) != 0) p += 1 + B(p);
+                if (p >= n) return false;
+                p++;
+            }
+        }
+        if (r.Kind == "BMP")
+        {
+            int w = LE32(18), bits = LE16(28);
+            long h = Math.Abs((long)LE32(22));
+            if (LE32(14) != 40 || LE32(10) != 54 || LE16(26) != 1 || LE32(30) != 0 ||
+                bits is not (16 or 24 or 32) || w <= 0 || h == 0 || LE32(46) != 0) return false;
+            format = $"BMP · {w} × {h}";
+            long stride = ((long)w * bits + 31) / 32 * 4;
+            if (LE32(34) != 0 && LE32(34) != n - 54) return false;
+            return stride <= n && stride * h == n - 54;
+        }
+        if (r.Kind == "WEBP" && n >= 26 && LE32(4) == n - 8)
+        {
+            int len = LE32(16);
+            if (len < 6 || len + (long)(len & 1) != n - 20 || ((len & 1) != 0 && B(n - 1) != 0)) return false;
+            if (LE32(12) == 0x4C385056 && B(20) == 0x2F && B(24) < 32) // VP8L
+            {
+                int bits = LE32(21);
+                format = $"WebP · {(bits & 16383) + 1} × {((bits >> 14) & 16383) + 1}";
+                return true;
+            }
+            if (LE32(12) == 0x20385056 && len > 10 && (B(20) & 0x19) == 0x10 && // VP8
+                B(23) == 0x9D && LE16(24) == 0x2A01 && (LE16(26) & 0x3FFF) != 0 && (LE16(28) & 0x3FFF) != 0)
+            {
+                format = $"WebP · {LE16(26) & 16383} × {LE16(28) & 16383}";
+                int first = (LE32(20) & 0xFFFFFF) >> 5;
+                if (first > 0 && first < len - 10) return true;
+            }
+        }
+        return false;
+    }
+}

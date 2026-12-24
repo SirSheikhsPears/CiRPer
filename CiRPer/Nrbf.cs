@@ -14,9 +14,16 @@ internal static class Nrbf
         public bool Scripted;
     }
 
+    private const string Asset = "AdaptiveRoads.Manager.AssetData", Metadata = Asset + "+NetInfoMetaData";
+    // The spelling is part of the serialized type names.
+    private const string Net = "AdaptiveRoads.Manager.NetInfoExtionsion+Net",
+        Track = "AdaptiveRoads.Manager.NetInfoExtionsion+Track";
+
     private sealed class Schema
     {
         public string Type;
+        public int Library;
+        public int[] ClassLibraries;
         public string[] Names;
         public byte[] Types, Args;
         public readonly Dictionary<string, int> Members = new(StringComparer.Ordinal);
@@ -25,6 +32,8 @@ internal static class Nrbf
     private sealed class Node
     {
         public int Id;
+        public int TrackLibrary, TrackLength;
+        public bool[] Nulls;
         public string Text;
         public Schema Schema;
         public Block Block;
@@ -39,7 +48,8 @@ internal static class Nrbf
         if (!ok) throw new InvalidDataException(reason);
     }
 
-    public static List<Block> Inspect(Reader r, out string summary, out string warning)
+    public static List<Block> Inspect(Reader r, out string summary, out string warning,
+        Func<string, int, string, string, string, string, bool> track, out bool tracksComplete)
     {
         var nodes = new Dictionary<int, Node>();
         var schemas = new Dictionary<int, Schema>();
@@ -47,6 +57,8 @@ internal static class Nrbf
         var used = new HashSet<int>();
         var references = new HashSet<int>();
         var blocks = new List<Block>();
+        int adaptive = 0;
+        bool invalidElement = false;
         int records = 0, fields = 0, textBytes = 0;
 
         string Text()
@@ -58,12 +70,14 @@ internal static class Nrbf
             return value;
         }
 
-        byte Extra(int type)
+        byte Extra(int type, out string name, out int library)
         {
+            name = null;
+            library = 0;
             Check(type <= 7, "Unknown element type");
             if (type is 0 or 7) return r.U8();
-            if (type is 3 or 4) Text();
-            if (type == 4) used.Add(r.I32());
+            if (type is 3 or 4) name = Text();
+            if (type == 4) used.Add(library = r.I32());
             return 0;
         }
 
@@ -92,8 +106,14 @@ internal static class Nrbf
                 def.Members.Add(name, i);
             }
             for (int i = 0; i < n; i++) def.Types[i] = r.U8();
-            for (int i = 0; i < n; i++) def.Args[i] = Extra(def.Types[i]);
-            if (tag == 5) used.Add(r.I32());
+            string child = type switch { Asset => Metadata, Metadata => Net, Net => Track + "[]", _ => null };
+            for (int i = 0; i < n; i++)
+            {
+                def.Args[i] = Extra(def.Types[i], out string name, out int library);
+                if (track != null && child != null && name == child && library > 0)
+                    (def.ClassLibraries ??= new int[n])[i] = library;
+            }
+            if (tag == 5) used.Add(def.Library = r.I32());
             schemas.Add(id, def);
             return def;
         }
@@ -101,9 +121,11 @@ internal static class Nrbf
         void ReadArray(int tag, Node node, int depth)
         {
             int count = 1, type;
+            bool vector = false;
             if (tag == 7)
             {
                 int shape = r.U8(), rank = r.I32();
+                vector = shape == 0 && rank == 1;
                 Check(shape <= 5 && rank > 0 && rank <= 32);
                 for (int i = 0; i < rank; i++)
                 {
@@ -120,7 +142,12 @@ internal static class Nrbf
                 Check(count >= 0);
                 type = tag == 15 ? 0 : tag == 16 ? 2 : 1;
             }
-            byte arg = Extra(type);
+            byte arg = Extra(type, out string name, out int library);
+            if (track != null && vector && name == Track && library > 0)
+            {
+                node.TrackLibrary = library;
+                node.TrackLength = count;
+            }
             if (type == 0 && arg == 2)
             {
                 Check(blocks.Count < 4096, "Byte array limit exceeded");
@@ -141,11 +168,17 @@ internal static class Nrbf
                 tag = r.U8();
                 if (tag == 12)
                 {
-                    Check(libraries.Add(r.I32()), "Duplicate library");
-                    Text();
+                    int library = r.I32();
+                    Check(libraries.Add(library), "Duplicate library");
+                    if (Text() == "AdaptiveRoads") adaptive = adaptive == 0 ? library : -1;
                 }
             } while (tag == 12);
-            if (tag == 10) return 1;
+            if (tag == 10)
+            {
+                if (track != null && (parent?.Schema?.Type is Asset or Metadata or Net or Track))
+                    (parent.Nulls ??= new bool[parent.Schema.Names.Length])[field] = true;
+                return 1;
+            }
             if (tag is 13 or 14)
             {
                 int run = tag == 13 ? r.U8() : r.I32();
@@ -154,6 +187,8 @@ internal static class Nrbf
             }
             if (tag == 8)
             {
+                // A boxed primitive is not a null Track array element.
+                if (parent?.TrackLibrary > 0) invalidElement = true;
                 Primitive(r.U8());
                 return 1;
             }
@@ -189,17 +224,64 @@ internal static class Nrbf
             return 1;
         }
 
-        // Follow a fixed number of links only after all reference IDs have been checked.
+        // Fixed-depth lookups. A dangling ID cannot confirm a binding.
         Node Follow(Node node, string key)
         {
             if (node?.Schema == null || node.Links == null || !node.Schema.Members.TryGetValue(key, out int field))
                 return null;
-            return node.Links.TryGetValue(field, out int id) ? nodes[id] : null;
+            return node.Links.TryGetValue(field, out int id) && nodes.TryGetValue(id, out var value) ? value : null;
+        }
+
+        bool Tracks(Node root)
+        {
+            bool Is(Node node, string type) => node?.Schema?.Type == type && node.Schema.Library == adaptive;
+            if (adaptive <= 0 || !Is(root, Asset)) return false;
+            bool complete = !invalidElement;
+            bool Child(Node owner, string key, string type, out Node value)
+            {
+                value = null;
+                var schema = owner.Schema;
+                if (schema.Members.TryGetValue(key, out int field) && schema.ClassLibraries?[field] == adaptive)
+                {
+                    if (owner.Nulls?[field] == true) return false;
+                    value = Follow(owner, key);
+                    if (type == Track + "[]" ? value?.TrackLibrary == adaptive : Is(value, type)) return true;
+                }
+                complete = false;
+                return false;
+            }
+            string Checksum(Node item, string key)
+            {
+                var schema = item.Schema;
+                if (schema.Members.TryGetValue(key, out int field) && schema.Types[field] == 1)
+                {
+                    if (item.Nulls?[field] == true) return null;
+                    if (Follow(item, key)?.Text is string checksum) return checksum;
+                }
+                complete = false;
+                return "?"; // Unresolved, distinct from an empty string or explicit null.
+            }
+            foreach (string key in root.Schema.Names)
+                if (key != "VersionString" && Array.IndexOf(Variants, key) < 0) complete = false;
+            foreach (string variant in Variants)
+            {
+                if (!Child(root, variant, Metadata, out var meta) || !Child(meta, "NetData", Net, out var net) ||
+                    !Child(net, "Tracks", Track + "[]", out var array)) continue;
+                if (array.TrackLength > 4096) { complete = false; continue; }
+                for (int i = 0; i < array.TrackLength; i++)
+                {
+                    if (array.Links == null || !array.Links.TryGetValue(i, out int id)) continue; // Null or null run.
+                    if (!nodes.TryGetValue(id, out var item) || !Is(item, Track)) { complete = false; continue; }
+                    if (!track(variant, i, Checksum(item, "m_mesh"), Checksum(item, "m_material"),
+                        Checksum(item, "m_lodMesh"), Checksum(item, "m_lodMaterial"))) return false;
+                }
+            }
+            return complete;
         }
 
         void Scripts(Node root)
         {
-            if (root.Schema?.Type != "AdaptiveRoads.Manager.AssetData") return;
+            if (root.Schema?.Type != Asset) return;
             foreach (string variant in Variants)
             {
                 var net = Follow(Follow(root, variant), "NetData");
@@ -237,6 +319,7 @@ internal static class Nrbf
             }
         }
 
+        tracksComplete = false;
         summary = "NRBF · UNRESOLVED";
         warning = null;
         try
@@ -249,6 +332,8 @@ internal static class Nrbf
             r.Skip(1);
             Check(r.Remaining == 0, "Data after MessageEnd");
             Check(nodes.TryGetValue(rootId, out var root), "Missing root");
+            // The stream is fully framed. Preserve independent paths if another ID is unresolved.
+            if (track != null) tracksComplete = Tracks(root);
             foreach (int id in references) Check(nodes.ContainsKey(id), "Missing object");
             Check(used.IsSubsetOf(libraries), "Missing library");
             Scripts(root);
