@@ -179,6 +179,7 @@ internal sealed partial class Package
             ChargeText(json.Serialize(key).Length + json.Serialize(value).Length + (item.Info.Count == 0 ? 1 : 2));
             item.Info.Add(key, value);
         });
+        BuildRelationships();
         int errors = Records.Count(x => x.Error != null);
         if (errors > 0) Warnings.Add($"Range or MD5 errors in {errors} records.");
         if (gaps.Count > 0) Warnings.Add($"Unindexed ranges: {gaps.Count}.");

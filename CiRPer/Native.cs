@@ -67,6 +67,24 @@ internal static class Native
         var info = new Props();
         int offset = 0, blobs = 0;
         string context = "UNKNOWN";
+        int referenceBudget = 65536;
+
+        // Capture existing reads only; do not extend the native parser's read range.
+        void Capture(Props summary, params string[] reference)
+        {
+            int cost = 32;
+            foreach (string value in reference) cost += value.Length;
+            if (cost > referenceBudget)
+            {
+                summary["resourceReferencesPartial"] = true;
+                info["resourceReferencesPartial"] = true;
+                return;
+            }
+            referenceBudget -= cost;
+            if (!summary.TryGetValue("resourceReferences", out var existing))
+                summary["resourceReferences"] = existing = new List<string[]>();
+            ((List<string[]>)existing).Add(reference);
+        }
 
         void Blob(string name, string path, int stride = 1)
         {
@@ -87,8 +105,14 @@ internal static class Native
             for (int i = 0; i < count; i++) r.Str(4096);
         }
 
+        void ModelRefs(Props summary, string kind, int index)
+        {
+            if (summary == null) { ReadStrings(4); return; }
+            Capture(summary, "model", $"{kind}[{index}]", r.Str(4096), r.Str(4096), r.Str(4096), r.Str(4096));
+        }
+
         // PackageHelper.CustomDeserialize. Nested parade arrays have fixed element types.
-        int Elements(string type)
+        int Elements(string type, Props models = null)
         {
             int count = r.Count();
             for (int i = 0; i < count; i++)
@@ -126,9 +150,9 @@ internal static class Native
                         }
                         r.Skip(version >= 9 ? 12 : 4);
                         break;
-                    case "NetInfo+Segment[]": ReadStrings(4); r.Skip(version >= 11 ? 34 : 18); break;
+                    case "NetInfo+Segment[]": ModelRefs(models, "Segment", i); r.Skip(version >= 11 ? 34 : 18); break;
                     case "NetInfo+Node[]":
-                        ReadStrings(4); r.Skip(14);
+                        ModelRefs(models, "Node", i); r.Skip(14);
                         if (version >= 9)
                         {
                             r.Skip(8); ReadStrings(r.Count()); ReadStrings(r.Count()); r.Skip(5);
@@ -156,11 +180,18 @@ internal static class Native
         {
             int count = r.Count(1, 4096);
             summary["fields"] = count;
+            var modelFields = owner == "NetInfo" ? new HashSet<string>(StringComparer.Ordinal) : null;
             for (int i = 0; i < count; i++)
             {
                 string type = Header(r, out bool canonical);
                 if (type == null) continue;
                 string key = r.Str(512);
+                if (owner == "NetInfo" && (key is "m_segments" or "m_nodes") &&
+                    (!modelFields.Add(key) || type != (key == "m_segments" ? "NetInfo+Segment[]" : "NetInfo+Node[]")))
+                    summary["resourceReferencesPartial"] = true;
+                if (owner == "CustomAssetMetaData" && key == "assetRef" &&
+                    (!canonical || type != "ColossalFramework.Packaging.Package+Asset" || summary.ContainsKey(key)))
+                    summary["resourceReferencesPartial"] = true;
                 bool link = owner == "CustomAssetMetaData" && key == "userDataRef";
                 if (link && (summary.ContainsKey(key) || !canonical || type != "ColossalFramework.Packaging.Package+Asset"))
                     summary["linkIssue"] = "Repeated or unsupported userDataRef field";
@@ -176,6 +207,9 @@ internal static class Native
                     if (link && value.Length != 32) summary["linkIssue"] = "Invalid userDataRef length";
                     if (link && value.Length == 32) summary[key] = value;
                     else if (assetRef || key == "templateName") summary[key] = Reader.Clip(value, 256);
+                    if (type == "NetInfo" && owner.EndsWith("AI", StringComparison.Ordinal) &&
+                        key is "m_elevatedInfo" or "m_bridgeInfo" or "m_slopeInfo" or "m_tunnelInfo")
+                        Capture(summary, "elevation", key, value);
                 }
                 else if (Integers.Contains(type))
                 {
@@ -225,7 +259,10 @@ internal static class Native
                     default:
                         if (!type.EndsWith("[]", StringComparison.Ordinal))
                             throw new InvalidDataException($"Unknown field {key} ({type})");
-                        int n = Elements(type);
+                        bool model = owner == "NetInfo" &&
+                            ((key == "m_segments" && type == "NetInfo+Segment[]") ||
+                             (key == "m_nodes" && type == "NetInfo+Node[]"));
+                        int n = Elements(type, model ? summary : null);
                         if (key is "m_lanes" or "m_segments" or "m_nodes" or "m_props" or "mods") summary[key] = n;
                         break;
                 }
@@ -255,7 +292,8 @@ internal static class Native
                     case "UnityEngine.SkinnedMeshRenderer" or "UnityEngine.MeshRenderer":
                         int materials = r.Count();
                         details["materials"] = materials;
-                        ReadStrings(materials);
+                        for (int j = 0; j < materials; j++)
+                            Capture(details, "renderer", $"Material[{j}]", r.Str(4096));
                         if (component == "UnityEngine.SkinnedMeshRenderer") details["mesh"] = r.Str(128);
                         break;
                     default:
@@ -300,10 +338,11 @@ internal static class Native
                     for (int i = 0; i < properties; i++)
                     {
                         int kind = r.I32();
-                        r.Str(4096);
+                        string property = r.Str(4096);
                         if (kind is 0 or 1) r.Skip(16);
                         else if (kind == 2) r.Skip(4);
-                        else if (kind == 3) { if (!r.Bool()) r.Str(4096); }
+                        else if (kind == 3)
+                            Capture(info, "texture", property, r.Bool() ? "" : r.Str(4096));
                         else throw new InvalidDataException("Unknown material property");
                     }
                     break;

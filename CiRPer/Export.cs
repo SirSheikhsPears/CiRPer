@@ -11,6 +11,18 @@ namespace CrpInspector;
 
 internal sealed partial class Package
 {
+    private sealed class ZipHashStream : CryptoStream
+    {
+        private readonly FileStream output;
+        internal ZipHashStream(FileStream output, HashAlgorithm hash)
+            : base(output, hash, CryptoStreamMode.Write, leaveOpen: true) => this.output = output;
+        public override long Position
+        {
+            get => output.Position;
+            set => throw new NotSupportedException();
+        }
+    }
+
     // A module name is evidence. Only the entry ordinal is used as a path.
     private static string EntryName(int i) => $"resources/{i + 1:D6}.bin";
 
@@ -79,7 +91,7 @@ internal sealed partial class Package
         try
         {
             // Hash the outgoing ZIP byte stream. No second archive reader or extraction.
-            using (var meter = new CryptoStream(output, written, CryptoStreamMode.Write, leaveOpen: true))
+            using (var meter = new ZipHashStream(output, written))
             {
                 using var zip = new ZipArchive(meter, ZipArchiveMode.Create, leaveOpen: true);
                 for (int i = 0; i < chosen.Length; i++)

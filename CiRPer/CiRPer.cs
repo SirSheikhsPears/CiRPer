@@ -28,9 +28,11 @@ internal sealed class CiRPer : Form
     private static readonly Color Secondary = ColorTranslator.FromHtml("#AAAAAA");
     private static readonly Color Teal = ColorTranslator.FromHtml("#21665F");
     private static readonly Color Warning = ColorTranslator.FromHtml("#F07860");
+    private static readonly Color Normal = ColorTranslator.FromHtml("#79C784");
+    private static readonly Color Attention = ColorTranslator.FromHtml("#E5B567");
 
     private readonly DataGridView grid = new();
-    private readonly TextBox header = Readout();
+    private readonly RichTextBox header = Readout();
     private readonly RichTextBox details = new()
     {
         Dock = DockStyle.Fill, ReadOnly = true, DetectUrls = false, EnableAutoDragDrop = false,
@@ -52,10 +54,11 @@ internal sealed class CiRPer : Form
     private Package package;
     private bool busy;
 
-    private static TextBox Readout() => new()
+    private static RichTextBox Readout() => new()
     {
         Multiline = true, Dock = DockStyle.Fill, ReadOnly = true, BackColor = Surface,
-        BorderStyle = BorderStyle.None, ScrollBars = ScrollBars.Vertical, WordWrap = true, ForeColor = Primary
+        BorderStyle = BorderStyle.None, ScrollBars = RichTextBoxScrollBars.Vertical, WordWrap = true, ForeColor = Primary,
+        DetectUrls = false, EnableAutoDragDrop = false
     };
 
     private static Button ActionButton(string caption, Color color) => new()
@@ -114,6 +117,7 @@ internal sealed class CiRPer : Form
         title.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         title.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         title.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        title.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         const string subtitle = "— Cities: Skylines CRP inspector & extractor";
         var brand = new Panel { Dock = DockStyle.Fill, Margin = new Padding(3, 0, 3, 0),
             Font = new Font(Font.FontFamily, 17, FontStyle.Bold),
@@ -143,11 +147,30 @@ internal sealed class CiRPer : Form
         title.Controls.Add(export, 2, 0);
         layout.Controls.Add(title, 0, 0);
         header.AccessibleName = "Package information";
-        header.Text = "Open a local CRP file. Inspection does not run the game or asset code.\r\n" +
+        header.Text = "Drop a local CRP file here or use Open CRP. Inspection does not run the game or asset code.\r\n" +
             "Click a name to see details. Use the checkboxes or the Space key to select resources for export.";
+        header.AllowDrop = true;
+        string DropPath(DragEventArgs e)
+        {
+            if (busy || (e.AllowedEffect & DragDropEffects.Copy) == 0 ||
+                e.Data?.GetDataPresent(DataFormats.FileDrop, false) != true) return null;
+            return e.Data.GetData(DataFormats.FileDrop, false) is string[] files && files.Length == 1 &&
+                files[0]?.EndsWith(".crp", StringComparison.OrdinalIgnoreCase) == true ? files[0] : null;
+        }
+        void DragCrp(object sender, DragEventArgs e) =>
+            e.Effect = DropPath(e) != null ? DragDropEffects.Copy : DragDropEffects.None;
+        header.DragEnter += DragCrp;
+        header.DragOver += DragCrp;
+        header.DragDrop += async (_, e) =>
+        {
+            string path = DropPath(e);
+            e.Effect = DragDropEffects.None; // Do not insert dropped data into the RichTextBox.
+            if (path != null) await LoadFile(path);
+        };
         layout.Controls.Add(header, 0, 1);
-        filter.Items.AddRange(new[] { "All", "Index", "Objects", "Metadata", "Files", "PE / .NET", "Needs review" });
-        filter.SelectedIndex = 0;
+        filter.Items.AddRange(new[] { "All", "Needs review", "Meshes", "Textures", "Materials",
+            "Index", "Objects", "Metadata", "Files", "PE / .NET" });
+        filter.SelectedItem = "All";
         filter.AccessibleName = "Content filter";
         filter.ItemHeight = Font.Height + 2;
         filter.DrawItem += (_, e) =>
@@ -217,13 +240,12 @@ internal sealed class CiRPer : Form
         grid.DefaultCellStyle.SelectionBackColor = Teal;
         grid.DefaultCellStyle.SelectionForeColor = Primary;
         grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "ZIP", Width = 44, ThreeState = false, FlatStyle = FlatStyle.Flat });
-        foreach (var column in new[] { ("#", 63), ("Name", 200), ("Type", 150), ("Bytes", 105), ("Offset", 105) })
+        foreach (var column in new[] { ("Name", 220), ("Type", 120), ("Used by", 240), ("Bytes", 105) })
             grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = column.Item1, Width = column.Item2,
                 SortMode = DataGridViewColumnSortMode.NotSortable });
-        grid.Columns[2].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-        grid.Columns[2].MinimumWidth = 100;
-        grid.Columns[4].DefaultCellStyle.Alignment = grid.Columns[5].DefaultCellStyle.Alignment =
-            DataGridViewContentAlignment.MiddleRight;
+        grid.Columns[1].AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
+        grid.Columns[1].MinimumWidth = 100;
+        grid.Columns[4].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
         grid.CellValueNeeded += (_, e) =>
         {
             if (e.RowIndex < 0 || e.RowIndex >= shown.Count) return;
@@ -231,11 +253,10 @@ internal sealed class CiRPer : Form
             e.Value = e.ColumnIndex switch
             {
                 0 => selected.Contains(row),
-                1 => row.Index == null ? "—" : (row.Layer == "record" ? "" : "↳ ") + row.Index,
-                2 => Clean(row.Name),
-                3 => (HasIssue(row) ? "! " : "") + LabelOf(row),
+                1 => Clean(package.DisplayName(row)),
+                2 => (HasIssue(row) ? "! " : "") + LabelOf(row),
+                3 => Clean(package.UsedBy(row)),
                 4 => row.CanExport ? row.Size.ToString("N0") : "—",
-                5 => row.CanExport ? row.Offset.ToString("N0") : "—",
                 _ => null
             };
         };
@@ -243,9 +264,9 @@ internal sealed class CiRPer : Form
         {
             if (e.RowIndex < 0 || e.RowIndex >= shown.Count) return;
             var row = shown[e.RowIndex];
-            bool issue = HasIssue(row);
-            e.CellStyle.ForeColor = issue ? Warning : e.ColumnIndex == 1 ? Secondary : Primary;
-            e.CellStyle.SelectionForeColor = issue ? Warning : Primary;
+            Color ink = AssessmentColor(row);
+            e.CellStyle.ForeColor = ink;
+            e.CellStyle.SelectionForeColor = ink;
             e.CellStyle.BackColor = row.Layer == "record" ? Surface : Canvas;
         };
         grid.CurrentCellChanged += (_, _) => Describe();
@@ -308,36 +329,53 @@ internal sealed class CiRPer : Form
         if (package == null) return;
         string query = search.Text.Trim();
         bool Match(string s) => s?.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
-        bool Include(Resource r) => filter.SelectedIndex switch
+        bool Include(Resource r) => filter.SelectedItem switch
         {
-            1 => r.Layer == "record", 2 => r.Layer == "object",
-            3 => r.Layer == "metadata" || r.Kind.EndsWith("MetaData", StringComparison.Ordinal) ||
+            "Needs review" => r.NeedsReview,
+            "Meshes" => r.Layer == "record" && r.Type == 4,
+            "Materials" => r.Layer == "record" && r.Type == 2,
+            "Textures" => (r.Layer == "record" && r.Type == 3) ||
+                (r.Layer == "file" && RecordOf(r)?.Type == 3 &&
+                    r.Kind is "DDS" or "PNG" or "JPEG" or "GIF" or "BMP" or "WEBP"),
+            "Index" => r.Layer == "record",
+            "Objects" => r.Layer == "object",
+            "Metadata" => r.Layer == "metadata" || r.Kind.EndsWith("MetaData", StringComparison.Ordinal) ||
                 r.Kind == "UserAssetData" || r.Value("context")?.Contains("m_AssetData") == true,
-            4 => r.Layer == "file", 5 => r.PE != null, 6 => r.NeedsReview, _ => true
+            "Files" => r.Layer == "file",
+            "PE / .NET" => r.PE != null,
+            _ => true
         };
         grid.RowCount = 0;
-        shown = package.Rows.Where(r => Include(r) && (query.Length == 0 || Match(r.Name) || Match(r.Kind) ||
+        shown = package.Rows.Where(r => Include(r) && (query.Length == 0 || Match(package.DisplayName(r)) ||
+            Match(package.UsedBy(r)) || package.RelationshipDetails(r, false).Any(Match) || Match(r.Name) || Match(r.Kind) ||
             Match(LabelOf(r)) || Match(r.Sha256) || Match(r.PE?.Mvid) || Match(r.PE?.ModuleName) ||
             Match(r.Value("stored")) || Match(r.Value("context")) || Match(r.Value("path")) ||
             Match(r.Value("key")) || (r.Value("roadBuilderNames") == "True" && Match("Road Builder")))).ToList();
         grid.RowCount = shown.Count;
-        if (shown.Count > 0) grid.CurrentCell = grid[2, 0];
+        if (shown.Count > 0) grid.CurrentCell = grid[1, 0];
         Describe();
         UpdateCount();
     }
 
     private Resource RecordOf(Resource r) => r.Index.HasValue ? package?.Records[r.Index.Value] : null;
 
-    // A warning marks a specific finding. NeedsReview also includes every recognized PE.
-    private bool HasIssue(Resource r)
+    // Preserve the existing issue counter and warning marker.
+    private bool HasIssue(Resource r) => HasRedIssue(r) ||
+        r.Value("classification") == "Unresolved content" || r.Kind == "UNRESOLVED";
+
+    private bool HasRedIssue(Resource r)
     {
         var record = RecordOf(r);
         return r.Error != null || r.Warning != null || r.Info.ContainsKey("warning") ||
             r.Info.ContainsKey("linkIssue") || r.Info.ContainsKey("partialPE") || r.Info.ContainsKey("scan") ||
-            r.Value("classification") is "Unexpected executable content" or "Invalid structure" or "Unresolved content" ||
-            r.Kind is "PE_CLI" or "UNRESOLVED" || record?.Error != null || record?.Warning != null ||
+            r.Value("classification") is "Unexpected executable content" or "Invalid structure" ||
+            r.Kind == "PE_CLI" || record?.Error != null || record?.Warning != null ||
             record?.Info.ContainsKey("linkIssue") == true;
     }
+
+    private Color AssessmentColor(Resource r) => HasRedIssue(r) ? Warning :
+        (r.Value("classification") is "Standalone assembly" or "Contains PE" or "Uninspected content" or "Unresolved content" ||
+            r.Kind == "UNRESOLVED") ? Attention : Normal;
 
     private void Describe()
     {
@@ -401,11 +439,11 @@ internal sealed class CiRPer : Form
             Put(Clean(value.ToString()) + "\n", warning ? Warning : Primary, face);
         }
 
-        string name = Clean(r.Name);
+        string name = Clean(package.DisplayName(r));
         Put((name.Length > 42 ? Reader.Clip(name, 42) + "…" : name) + "\n", Primary, title);
         Put(Clean(type) + "\n", Secondary);
         Section("Assessment");
-        Put(Clean(category ?? "Resource information") + "\n", HasIssue(r) ? Warning : Primary, bold);
+        Put(Clean(category ?? "Resource information") + "\n", AssessmentColor(r), bold);
         Put("\n", Primary, gap);
         text.Append(Clean(explanation)).Append('\n');
         if (r.Value("assessment") is string safety)
@@ -414,6 +452,12 @@ internal sealed class CiRPer : Form
             Put(Clean(safety) + "\n", Warning, bold);
         }
 
+        var relationships = package.RelationshipDetails(r).ToArray();
+        if (relationships.Length > 0)
+        {
+            Section("Resource relationships");
+            foreach (string relationship in relationships) Put(Clean(relationship) + "\n", Primary);
+        }
         Section("Technical information");
         Line("Content type", pe == null ? type : (pe.Kind == "DOTNET" ? ".NET " : "PE ") + fileType);
         Line("Metadata context", context, context == "Unresolved");
@@ -460,12 +504,19 @@ internal sealed class CiRPer : Form
         }
 
         Section("Additional diagnostics");
-        if (name.Length > 42) Line("Resource name", name);
+        if (name.Length > 42) Line("Display name", name);
+        Line("Original resource name", r.Name);
+        Line("Record index", r.Index);
+        Line("Original object name", record?.Value("name"));
         Line("Kind / layer", r.Kind + " · " + r.Layer);
         if (pe != null && r.Value("scripted") == "True")
             Line("AN Scripted Flags", r.Value("roadBuilderNames") == "True" ? "Road Builder name set" : "ExpressionWrapper");
         foreach (var pair in r.Info)
-            Line(pair.Key, pair.Value ?? "—", pair.Key is "warning" or "review" or "linkIssue" or "scan" or "partialPE");
+            if (pair.Key == "resourceReferences" && pair.Value is List<string[]> references)
+            {
+                foreach (var reference in references) Line("Reference", string.Join(" · ", reference));
+            }
+            else Line(pair.Key, pair.Value ?? "—", pair.Key is "warning" or "review" or "linkIssue" or "scan" or "partialPE");
 
         // Insert plain text once. Only the application supplies the formatting.
         details.Text = text.ToString();
@@ -491,7 +542,12 @@ internal sealed class CiRPer : Form
         using var dialog = new OpenFileDialog { Filter = "Cities: Skylines (*.crp)|*.crp",
             CheckFileExists = true, RestoreDirectory = true, DereferenceLinks = false };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        string path = dialog.FileName;
+        await LoadFile(dialog.FileName);
+    }
+
+    private async Task LoadFile(string path)
+    {
+        if (busy) return;
         busy = true;
         UpdateCount();
         Message("Reading the index and data, checking hashes…");
@@ -503,7 +559,7 @@ internal sealed class CiRPer : Form
             shown.Clear();
             selected.Clear();
             search.Clear();
-            filter.SelectedIndex = 0;
+            filter.SelectedItem = "All";
             package = next;
             int images = 0, issues = 0;
             foreach (var row in next.Rows)
@@ -515,9 +571,22 @@ internal sealed class CiRPer : Form
             string summary = $"{images} executable image{(images == 1 ? "" : "s")} detected   ·   " +
                 $"{issues} require{(issues == 1 ? "s" : "")} additional structural or contextual review";
             string warnings = string.Join("   ", next.Warnings.Select(Clean));
-            header.Text = $"{Clean(next.FileName)}   ·   CRAP v{next.Version}   ·   {next.Size:N0} B   ·   Data at {next.DataStart}   ·   MD5 {next.Matched}/{next.Records.Count}\r\n" +
-                $"Package  {Clean(next.Name)}   ·   Version {next.PackageVersion}   ·   Main asset  {Clean(next.Main)}\r\n" +
-                "SHA-256  " + next.Sha256 + "\r\n" + summary + (warnings.Length == 0 ? "" : "\r\n" + warnings);
+            string prefix = $"{Clean(next.FileName)}   ·   CRAP v{next.Version}   ·   {next.Size:N0} B   ·   Data at {next.DataStart}   ·   MD5 {next.Matched}/{next.Records.Count}\n" +
+                $"Package  {Clean(next.Name)}   ·   Version {next.PackageVersion}   ·   Main asset  {Clean(next.Main)}\n" +
+                "SHA-256  " + next.Sha256 + "\n";
+            header.Text = prefix + summary + (warnings.Length == 0 ? "" : "\n" + warnings);
+            header.SelectAll();
+            header.SelectionColor = Primary;
+            header.Select(prefix.Length, summary.Length);
+            header.SelectionColor = images > 0 ? Warning :
+                (warnings.Length > 0 || next.Rows.Any(r => r.NeedsReview || HasIssue(r))) ? Attention : Normal;
+            if (warnings.Length > 0)
+            {
+                header.Select(prefix.Length + summary.Length + 1, warnings.Length);
+                header.SelectionColor = Warning;
+            }
+            header.Select(0, 0);
+            header.ScrollToCaret();
             ShowRows();
             if (images > 0)
                 Message("Executable content requires review. Code safety has not been verified.   " + warnings, true);
