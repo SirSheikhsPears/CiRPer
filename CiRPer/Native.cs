@@ -210,7 +210,8 @@ internal static class Native
                 if (owner == "NetInfo" && (key is "m_segments" or "m_nodes") &&
                     (!modelFields.Add(key) || type != (key == "m_segments" ? "NetInfo+Segment[]" : "NetInfo+Node[]")))
                     summary["resourceReferencesPartial"] = true;
-                if (owner == "PropInfo" && key == "m_lodObject" && type != "UnityEngine.GameObject")
+                bool lod = key == "m_lodObject" && owner is "PropInfo" or "BuildingInfo" or "BuildingInfoSub" or "VehicleInfo" or "VehicleInfoSub";
+                if (lod && type != "UnityEngine.GameObject")
                     summary["resourceReferencesPartial"] = true;
                 if (owner == "CustomAssetMetaData" && (key == "type" || type == "CustomAssetMetaData+Type") &&
                     (key != "type" || type != "CustomAssetMetaData+Type" || summary.ContainsKey("assetType")))
@@ -218,6 +219,9 @@ internal static class Native
                 if (owner == "CustomAssetMetaData" && key == "assetRef" &&
                     (!canonical || type != "ColossalFramework.Packaging.Package+Asset" || summary.ContainsKey(key)))
                     summary["resourceReferencesPartial"] = true;
+                if (owner == "CustomAssetMetaData" && (key is "imageRef" or "steamPreviewRef") &&
+                    (!canonical || type != "ColossalFramework.Packaging.Package+Asset" || summary.ContainsKey(key)))
+                    summary[key + "Invalid"] = true;
                 bool link = owner == "CustomAssetMetaData" && key == "userDataRef";
                 if (link && (summary.ContainsKey(key) || !canonical || type != "ColossalFramework.Packaging.Package+Asset"))
                     summary["linkIssue"] = "Repeated or unsupported userDataRef field";
@@ -233,7 +237,7 @@ internal static class Native
                     if (link && value.Length != 32) summary["linkIssue"] = "Invalid userDataRef length";
                     if (link && value.Length == 32) summary[key] = value;
                     else if (assetRef || key == "templateName") summary[key] = Reader.Clip(value, 256);
-                    if (owner == "PropInfo" && key == "m_lodObject" && type == "UnityEngine.GameObject")
+                    if (lod && type == "UnityEngine.GameObject")
                         Capture(summary, "lodObject", key, value);
                     if (type == "NetInfo" && owner.EndsWith("AI", StringComparison.Ordinal) &&
                         key is "m_elevatedInfo" or "m_bridgeInfo" or "m_slopeInfo" or "m_tunnelInfo")
@@ -329,7 +333,8 @@ internal static class Native
                         if (component == "UnityEngine.SkinnedMeshRenderer") details["mesh"] = r.Str(128);
                         break;
                     default:
-                        if (!component.EndsWith("Info", StringComparison.Ordinal) && !component.EndsWith("AI", StringComparison.Ordinal))
+                        if (component is not ("BuildingInfoSub" or "VehicleInfoSub") &&
+                            !component.EndsWith("Info", StringComparison.Ordinal) && !component.EndsWith("AI", StringComparison.Ordinal))
                             throw new InvalidDataException("Unknown component");
                         Fields(component, details);
                         break;

@@ -1,9 +1,39 @@
 ﻿using System;
+using System.Linq;
 
 namespace CrpInspector;
 
 internal sealed partial class Package
 {
+    internal System.Drawing.Bitmap Thumbnail()
+    {
+        var roots = Records.Where(r => r.Name == Main).Take(2).ToArray();
+        if (roots.Length != 1 || roots[0].Type != 103 || !roots[0].IsDescription || roots[0].NeedsReview) return null;
+        foreach (string key in new[] { "imageRef", "steamPreviewRef" })
+        {
+            string sum = roots[0].Value(key);
+            if (sum?.Length != 32 || roots[0].Info.ContainsKey(key + "Invalid")) continue;
+            var hits = Records.Where(r => string.Equals(r.Value("stored"), sum, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            if (hits.Length != 1 || hits[0].Type != 3 || hits[0].Value("stored") != sum ||
+                hits[0].Value("root") != "ColossalFramework.Importers.Image") continue;
+            var image = TextureImage(hits[0]);
+            if (image == null || ImageSuffix(image) != ".png" || image.Size > 4 * 1024 * 1024) continue;
+            int Word(int offset) => System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(data, image.Offset + offset));
+            if (Word(16) > 2048 || Word(20) > 2048) continue;
+            int p = 33;
+            while (p <= image.Size - 12 && Word(p + 4) == 0x49444154) p += 12 + Word(p);
+            if (p != image.Size - 12 || Word(p + 4) != 0x49454E44) continue;
+            try
+            {
+                using var input = new System.IO.MemoryStream(data, image.Offset, image.Size, false);
+                using var png = System.Drawing.Image.FromStream(input, false, true);
+                return new System.Drawing.Bitmap(png);
+            }
+            catch (Exception e) when (e is ArgumentException or OutOfMemoryException or System.Runtime.InteropServices.ExternalException) { }
+        }
+        return null;
+    }
+
     // Signature already checked the magic and minimum header. Check framing, not decoded pixels.
     private bool CompleteImage(Resource r, out string format)
     {

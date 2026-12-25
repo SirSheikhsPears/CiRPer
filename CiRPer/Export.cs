@@ -59,7 +59,59 @@ internal sealed partial class Package
         return $"resources/{i + 1:D6}_{Stem(name, "resource")}{suffix}";
     }
 
-    private static object Description(string output, Resource row)
+    internal sealed class ZipPlan
+    {
+        internal readonly Resource[] Originals, Excluded;
+        internal readonly HashSet<Resource> Manual;
+        internal readonly Dictionary<Resource, string> Paths = new();
+        internal readonly List<(Resource Row, string Name, string Role)> Derived = new();
+        internal const string ManifestName = "manifest.json";
+        internal readonly string Guide;
+        internal int Count => Originals.Length == 0 ? 0 : Originals.Length + Derived.Count + (Guide == null ? 1 : 2);
+
+        internal ZipPlan(Package package, HashSet<Resource> selected, HashSet<Resource> manual,
+            HashSet<Resource> excluded, bool obj, bool json)
+        {
+            Manual = new HashSet<Resource>(manual);
+            Originals = new Resource[selected.Count];
+            Excluded = new Resource[excluded.Count];
+            int included = 0, omitted = 0;
+            var pending = new HashSet<Resource>(selected);
+            void Take(Resource row)
+            {
+                if (row != null && pending.Remove(row)) Originals[included++] = row;
+            }
+            // Keep the source row number in the path. Show shared items only at their first use.
+            for (int i = 0; i < package.Rows.Count; i++)
+            {
+                var row = package.Rows[i];
+                if (excluded.Contains(row)) Excluded[omitted++] = row;
+                if (!selected.Contains(row)) continue;
+                Paths.Add(row, package.EntryName(i, row));
+                if (row.Type != 4) continue;
+                Guide = "README.txt";
+                Take(row);
+                if (!package.relationships.TryGetValue(row, out var links)) continue;
+                foreach (var b in links)
+                {
+                    if (b.Property == null) Take(b.Material);
+                    else if (b.Texture != null && selected.Contains(b.Material)) Take(package.TextureImage(b.Texture));
+                }
+            }
+            if (pending.Count != 0)
+                foreach (var row in package.Rows) Take(row);
+            foreach (var row in Originals)
+            {
+                if (!(obj && row.Type == 4 || json && row.Type == 2)) continue;
+                string role = package.ModelRole(row);
+                string stem = Path.GetFileNameWithoutExtension(Paths[row]);
+                string suffix = role == "unspecified" ? "" : "_" + role;
+                Derived.Add((row, "derived/" + stem + suffix + (row.Type == 4 ? ".obj" : ".json"), role));
+            }
+        }
+    }
+
+    private static object Description(string output, Resource row, bool manual)
     {
         string name = row.PE?.ModuleName ?? row.Value("sourceBlock") ?? row.Name;
         int dot = name.LastIndexOf('.');
@@ -72,13 +124,15 @@ internal sealed partial class Package
                 => "." + row.Kind.ToLowerInvariant(),
             _ => null
         };
-        return new { output, originalName = name, originalExtension = suffix,
+        return new { output, manual, originalName = name, originalExtension = suffix,
             detectedExtension = detected, resource = row };
     }
 
-    private void Readme(ZipArchive zip, Resource[] chosen, Dictionary<Resource, string> paths,
-        Dictionary<Resource, string> conversions)
+    private void Readme(ZipArchive zip, ZipPlan plan, List<(Resource Row, string Result)> conversions)
     {
+        var chosen = plan.Originals;
+        var paths = plan.Paths;
+        var results = conversions.ToLookup(c => c.Row, c => c.Result);
         // Only generated ZIP names can supply paths. Keep untrusted labels on one line.
         static string Label(string value)
         {
@@ -89,12 +143,12 @@ internal sealed partial class Package
             return text.ToString();
         }
 
-        string Result(Resource row) => conversions == null ? "not requested." : conversions[row];
-        using var writer = new StreamWriter(zip.CreateEntry("README.txt").Open(), new UTF8Encoding(false, true));
+        string Result(Resource row) => results.Contains(row) ? string.Join(", ", results[row]) : "not requested.";
+        using var writer = new StreamWriter(zip.CreateEntry(plan.Guide).Open(), new UTF8Encoding(false, true));
         writer.WriteLine($"CiRPer  |  {Label(Name)}  |  {Label(Main)}");
         writer.WriteLine("Keep the BIN files. They contain the original records.");
         writer.WriteLine("Open any listed OBJ in your 3D editor. Assign the textures below to each material manually.");
-        writer.WriteLine("OBJ omits vertex colors and tangents. Material JSON lists shader settings and texture references.");
+        writer.WriteLine("OBJ omits vertex colors and tangents. See manifest.json for face counts and channel omissions. Material JSON lists shader settings and texture references.");
         writer.WriteLine("See manifest.json for the complete list of exported DDS links.");
         if (relationshipLimited || relationshipPartial) writer.WriteLine("Some resource links could not be confirmed.");
 
@@ -108,7 +162,7 @@ internal sealed partial class Package
             if (obj.StartsWith("skipped.", StringComparison.Ordinal))
             {
                 writer.WriteLine("The BIN file contains the original mesh.");
-                if (LinkedDds(mesh).Any(link => paths.ContainsKey(link.Image)))
+                if (LinkedDds(mesh, paths).Any())
                     writer.WriteLine("You can still use the included DDS textures.");
             }
             if (mesh.Info.TryGetValue("colors", out var colors) && colors is int n && n > 0)
@@ -124,16 +178,15 @@ internal sealed partial class Package
             {
                 var material = group.Key;
                 writer.WriteLine();
-                if (material == null) writer.WriteLine("Material not confirmed.");
-                else
+                if (material != null)
                 {
                     bool included = paths.TryGetValue(material, out string path);
-                    writer.WriteLine($"Material #{material.Index} | {path ?? "Not selected"}");
+                    writer.WriteLine($"Material #{material.Index} | {path ?? "Excluded from ZIP"}");
                     if (included) writer.WriteLine("JSON " + Result(material));
                 }
                 foreach (var use in group.Where(b => b.Property == null))
-                    writer.WriteLine("Use " + Label(use.Use));
-                if (material == null) continue;
+                    writer.WriteLine("Use " + Label(use.Use) + (material == null ? " | Material: " + use.Missing : ""));
+                if (material == null || !paths.ContainsKey(material)) continue;
                 if (!group.Any(b => b.Property != null))
                     writer.WriteLine(relationshipLimited || !CompleteReferences(material)
                         ? "Texture links not confirmed." : "No texture properties.");
@@ -143,9 +196,7 @@ internal sealed partial class Package
                     string key = "  " + Label(link.Property);
                     if (link.Texture == null)
                     {
-                        string why = link.Detail.EndsWith(": Explicit null", StringComparison.Ordinal) ? "Explicit null" :
-                            link.Detail.EndsWith(": Not assigned", StringComparison.Ordinal) ? "Not assigned" : "Unconfirmed link";
-                        writer.WriteLine(key + " | " + why);
+                        writer.WriteLine(key + " | " + link.Missing);
                         continue;
                     }
                     var image = TextureImage(link.Texture);
@@ -162,21 +213,24 @@ internal sealed partial class Package
                 }
             }
         }
-        if (conversions != null)
-            foreach (var item in conversions)
-                if (item.Key.Type == 2 && item.Value.StartsWith("skipped.", StringComparison.Ordinal) &&
-                    (!relationships.TryGetValue(item.Key, out var uses) ||
-                     !uses.Any(b => b.Mesh != null && paths.ContainsKey(b.Mesh))))
-                    writer.WriteLine($"Other material #{item.Key.Index} | JSON {item.Value}");
+        foreach (var item in conversions)
+            if (item.Row.Type == 2 && item.Result.StartsWith("skipped.", StringComparison.Ordinal) &&
+                (!relationships.TryGetValue(item.Row, out var uses) ||
+                 !uses.Any(b => b.Mesh != null && paths.ContainsKey(b.Mesh))))
+                writer.WriteLine($"Other material #{item.Row.Index} | JSON {item.Result}");
     }
 
-    private void Manifest(ZipArchive zip, Resource[] chosen, Dictionary<Resource, string> paths, List<object> derived)
+    private void Manifest(ZipArchive zip, ZipPlan plan, List<object> derived, int skipped)
     {
+        var chosen = plan.Originals;
+        var paths = plan.Paths;
         var json = new JavaScriptSerializer();
-        using var writer = new StreamWriter(zip.CreateEntry("manifest.json").Open(), new UTF8Encoding(false, true));
+        using var writer = new StreamWriter(zip.CreateEntry(ZipPlan.ManifestName).Open(), new UTF8Encoding(false, true));
         writer.Write("{\"source\":");
         writer.Write(json.Serialize(new { FileName, Sha256, Size, Name, Version, PackageVersion, Main,
-            HeaderEnd, IndexEnd, DataStart, count = Records.Count, Matched, Warnings }));
+            HeaderEnd, IndexEnd, DataStart, count = Records.Count, Matched, Warnings,
+            planned = plan.Count, written = plan.Count - skipped,
+            guide = plan.Guide, manifest = ZipPlan.ManifestName }));
         // Deduplicate provenance for many children of the same physical asset.
         writer.Write(",\n\"records\":[");
         bool comma = false;
@@ -192,21 +246,69 @@ internal sealed partial class Package
         {
             if (i != 0) writer.Write(',');
             writer.WriteLine();
-            writer.Write(json.Serialize(Description(paths[chosen[i]], chosen[i])));
+            writer.Write(json.Serialize(Description(paths[chosen[i]], chosen[i], plan.Manual.Contains(chosen[i]))));
         }
-        writer.Write("],\n\"linkedTextures\":[");
+        writer.Write("],\n\"excluded\":[");
+        comma = false;
+        foreach (var row in plan.Excluded)
+        {
+            if (comma) writer.Write(',');
+            writer.Write(json.Serialize(new { row.Index, row.Layer, row.Offset, row.Size, row.Sha256 }));
+            comma = true;
+        }
+        writer.Write("],\n\"modelUses\":[");
         comma = false;
         foreach (var mesh in chosen.Where(r => r.Type == 4))
-            foreach (var link in LinkedDds(mesh))
+            if (relationships.TryGetValue(mesh, out var uses))
+                foreach (var b in uses.Where(b => b.Property == null))
+                {
+                    if (comma) writer.Write(',');
+                    bool active = b.Material != null && paths.ContainsKey(b.Material);
+                    writer.Write(json.Serialize(new { mesh = mesh.Index, b.Model.Source, b.Model.Part, b.Model.Role, b.Model.Slot,
+                        use = b.Use, material = active ? b.Material.Index : null,
+                        excludedMaterial = active ? null : b.Material?.Index,
+                        state = active ? "included" : b.Missing?.ToLowerInvariant() ?? "excluded" }));
+                    comma = true;
+                }
+        // Source references only. The plan alone determines which resources are written.
+        writer.Write("],\n\"sourceModelPairs\":[");
+        comma = false;
+        if (chosen.Any(r => r.Type == 4))
+            foreach (var pair in ModelPairs(paths))
             {
-                if (!paths.TryGetValue(link.Image, out string output)) continue;
                 if (comma) writer.Write(',');
-                writer.WriteLine();
-                writer.Write(json.Serialize(new { mesh = mesh.Index, use = link.Use, material = link.Material,
-                    property = link.Property, texture = link.Image.Index, output }));
+                writer.Write(json.Serialize(pair));
                 comma = true;
             }
-        if (derived != null)
+        // One assignment per source property, even without an exportable image.
+        writer.Write("],\n\"textureAssignments\":[");
+        comma = false;
+        var excluded = new HashSet<Resource>(plan.Excluded);
+        foreach (var material in chosen.Where(r => r.Type == 2))
+            if (relationships.TryGetValue(material, out var bindings))
+                foreach (var b in bindings.TakeWhile(b => b.Use == null))
+                {
+                    if (comma) writer.Write(',');
+                    var image = b.Texture == null ? null : TextureImage(b.Texture);
+                    string state = b.Missing?.ToLowerInvariant() ?? (image == null ? "no separate image" :
+                        paths.ContainsKey(image) ? "included" : excluded.Contains(image) ? "excluded" : "not selected");
+                    writer.Write(json.Serialize(new { material = material.Index, property = b.Property,
+                        texture = b.Texture?.Index, state }));
+                    comma = true;
+                }
+        writer.Write("],\n\"linkedTextures\":[");
+        comma = false;
+        foreach (var row in chosen.Where(r => r.Type is 2 or 4))
+            foreach (var (image, link) in LinkedDds(row, paths))
+            {
+                if (comma) writer.Write(',');
+                writer.WriteLine();
+                writer.Write(json.Serialize(new { mesh = link.Mesh?.Index, use = link.Use, material = link.Material.Index,
+                    link.Model.Source, link.Model.Part, link.Model.Role, link.Model.Slot,
+                    property = link.Property, texture = image.Index, output = paths[image] }));
+                comma = true;
+            }
+        if (derived.Count != 0)
         {
             writer.Write("],\n\"derived\":[");
             for (int i = 0; i < derived.Count; i++)
@@ -219,8 +321,10 @@ internal sealed partial class Package
         writer.WriteLine("]}");
     }
 
-    public (int Generated, int Skipped) Export(string path, Resource[] chosen, bool models)
+    internal (int Generated, int Skipped) Export(string path, ZipPlan plan)
     {
+        var chosen = plan.Originals;
+        var paths = plan.Paths;
         if (chosen.Length == 0 || !path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             throw new IOException("Select resources and choose a new .zip file.");
         LocalFile(path, false);
@@ -244,58 +348,50 @@ internal sealed partial class Package
             using (var meter = new ZipHashStream(output, written))
             {
                 using var zip = new ZipArchive(meter, ZipArchiveMode.Create, leaveOpen: true);
-                var paths = new Dictionary<Resource, string>(chosen.Length);
                 for (int i = 0; i < chosen.Length; i++)
                 {
                     var item = chosen[i];
                     if (Hex(hash.ComputeHash(data, item.Offset, item.Size)) != item.Sha256)
                         throw new InvalidDataException("Block contents have changed.");
-                    string name = EntryName(i, item);
-                    paths.Add(item, name);
+                    string name = paths[item];
                     var entry = zip.CreateEntry(name, CompressionLevel.Fastest);
                     using var stream = entry.Open();
                     stream.Write(data, item.Offset, item.Size);
                 }
-                List<object> derived = null;
-                Dictionary<Resource, string> conversions = null;
-                if (models)
+                var derived = new List<object>();
+                var conversions = new List<(Resource Row, string Result)>();
+                if (plan.Derived.Count != 0)
                 {
-                    derived = new List<object>();
-                    conversions = new Dictionary<Resource, string>();
                     int remaining = MaxBytes;
-                    for (int i = 0; i < chosen.Length; i++)
+                    foreach (var (row, outputName, role) in plan.Derived)
                     {
-                        var row = chosen[i];
-                        if (row.Layer != "record" || row.Type is not (2 or 4)) continue;
                         string original = paths[row];
                         const string limit = "The 256 MiB budget for derived files would be exceeded.";
                         string extension = null, reason = limit;
-                        var bytes = remaining == 0 ? null : Reconstruct(row, out extension, out reason);
+                        object geometry = null;
+                        var bytes = remaining == 0 ? null : Reconstruct(row, out extension, out reason, out geometry);
                         if (bytes == null || bytes.Length > remaining)
                         {
                             skipped++;
                             if (bytes != null) reason = limit;
-                            conversions.Add(row, "skipped. " + reason);
-                            derived.Add(new { original, row.Index, sourceSha256 = row.Sha256, skipped = reason });
+                            conversions.Add((row, "skipped. " + reason));
+                            derived.Add(new { original, row.Index, sourceSha256 = row.Sha256, planned = outputName, skipped = reason });
                             continue;
                         }
                         remaining -= bytes.Length;
-                        string role = ModelRole(row);
-                        string stem = Path.GetFileNameWithoutExtension(original);
-                        string outputName = "derived/" + stem + (role == "unspecified" ? "" : "_" + role) + extension;
                         var entry = zip.CreateEntry(outputName, CompressionLevel.Fastest);
                         using (var stream = entry.Open()) stream.Write(bytes, 0, bytes.Length);
-                        conversions.Add(row, outputName);
+                        conversions.Add((row, outputName));
                         generated++;
                         derived.Add(new { original, row.Index, row.Offset, row.Size, sourceSha256 = row.Sha256,
-                            output = outputName, length = bytes.Length, sha256 = Hex(hash.ComputeHash(bytes)), role,
+                            output = outputName, length = bytes.Length, sha256 = Hex(hash.ComputeHash(bytes)), role, geometry,
                             operation = extension == ".obj"
-                                ? "Static OBJ: local (x,y,-z), normals (x,y,-z), triangles (a,c,b), index +1, UV unchanged, groups by submesh. No colors, tangents or materials."
+                                ? "Static OBJ: local (x,y,-z), optional normals (x,y,-z), triangles (a,c,b), one-based indices, optional UV unchanged, groups by submesh. No colors, tangents or materials."
                                 : "Material JSON: ordered shader properties and texture checksums. No submesh assignment." });
                     }
                 }
-                if (chosen.Any(r => r.Type == 4)) Readme(zip, chosen, paths, conversions);
-                Manifest(zip, chosen, paths, derived);
+                if (plan.Guide != null) Readme(zip, plan, conversions);
+                Manifest(zip, plan, derived, skipped);
             }
             output.Flush(true);
             output.Position = 0;

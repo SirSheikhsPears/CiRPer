@@ -2,7 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using Binding = (CrpInspector.Resource Mesh, CrpInspector.Resource Material, CrpInspector.Resource Texture,
-    string Use, string Property, string Detail, string ShortUse);
+    string Use, string Property, string Detail, string ShortUse, string Missing, (int? Source, string Part, string Role, int? Slot) Model);
 
 namespace CrpInspector;
 
@@ -12,6 +12,7 @@ internal sealed partial class Package
     private readonly Dictionary<Resource, (string UsedBy, string Alias, string FileAlias, bool Shared)> labels = new();
     private readonly List<(Resource Owner, string Variant, int Index, string Mesh, string Material,
         string LodMesh, string LodMaterial)> tracks = new();
+    private readonly List<(int Detail, int Lod)> lodObjects = new();
     private bool relationshipPartial, relationshipLimited;
     private static readonly string[] ResourceRoots = { "", "UnityEngine.GameObject", "UnityEngine.Material",
         "UnityEngine.Texture2D", "UnityEngine.Mesh" };
@@ -71,13 +72,64 @@ internal sealed partial class Package
 
     private readonly Dictionary<Resource, string> imageFormats = new();
 
-    internal IEnumerable<(Resource Image, string Use, int Material, string Property)> LinkedDds(Resource mesh)
+    // Network parts share (Source, Part). A GameObject points to another object, not a renderer slot.
+    private IEnumerable<object> ModelPairs(Dictionary<Resource, string> paths)
     {
-        if (mesh.Type != 4 || !relationships.TryGetValue(mesh, out var links)) yield break;
+        var uses = relationships.Where(p => p.Key.Type == 4).SelectMany(p => p.Value)
+            .Where(b => b.Property == null && b.Model.Role != null).ToLookup(b => b.Model.Source.Value);
+        object End(Binding b) => new { source = b.Model.Source, part = b.Model.Part, mesh = b.Mesh.Index,
+            material = b.Material?.Index, slot = b.Model.Slot };
+        var chosen = new HashSet<int>();
+        var renderers = new Dictionary<int, int?>();
+        foreach (var source in uses)
+        {
+            var parts = source.GroupBy(b => b.Model.Part).ToArray();
+            if (!relationshipLimited && parts.Length == 1 && parts[0].All(b => b.Mesh == parts[0].First().Mesh))
+                renderers[source.Key] = parts[0].First().Mesh.Index;
+            if (!source.Any(b => paths.ContainsKey(b.Mesh))) continue;
+            chosen.Add(source.Key);
+            foreach (var part in parts)
+            {
+                if (part.Count() != 2 || !part.Any(b => paths.ContainsKey(b.Mesh))) continue;
+                var first = part.First();
+                var last = part.Last();
+                if (first.Model.Role == last.Model.Role) continue;
+                yield return new { detail = End(first.Model.Role == "DETAIL" ? first : last),
+                    lod = End(first.Model.Role == "LOD" ? first : last) };
+            }
+        }
+        foreach (var (detail, lod) in lodObjects)
+            if (chosen.Contains(detail) || chosen.Contains(lod))
+            {
+                renderers.TryGetValue(detail, out int? detailMesh);
+                renderers.TryGetValue(lod, out int? lodMesh);
+                yield return new { detailSource = detail, lodSource = lod, field = "m_lodObject", detailMesh, lodMesh };
+            }
+    }
+
+    internal void IncludeLinks(HashSet<Resource> manual, HashSet<Resource> selected, HashSet<Resource> excluded)
+    {
+        foreach (var mesh in manual.Where(r => r.Type == 4))
+            if (relationships.TryGetValue(mesh, out var uses))
+                foreach (var use in uses)
+                    if (use.Property == null && use.Material != null && !excluded.Contains(use.Material))
+                        selected.Add(use.Material);
+        foreach (var material in selected.Where(r => r.Type == 2).ToArray())
+            if (relationships.TryGetValue(material, out var links))
+                foreach (var link in links.TakeWhile(b => b.Use == null))
+                    if (link.Texture != null && TextureImage(link.Texture) is Resource image &&
+                        image.Kind == "DDS" && imageFormats.ContainsKey(image) && !excluded.Contains(image))
+                        selected.Add(image);
+    }
+
+    private IEnumerable<(Resource Image, Binding Link)> LinkedDds(Resource row, Dictionary<Resource, string> paths)
+    {
+        if (!relationships.TryGetValue(row, out var links)) yield break;
+        if (row.Type == 2 && !relationshipLimited && links.Any(b => b.Mesh != null && paths.ContainsKey(b.Mesh))) yield break;
         foreach (var link in links)
-            if (link.Texture != null && TextureImage(link.Texture) is Resource image &&
-                image.Kind == "DDS" && imageFormats.ContainsKey(image))
-                yield return (image, link.Use, link.Material.Index.Value, link.Property);
+            if (link.Texture != null && paths.ContainsKey(link.Material) && TextureImage(link.Texture) is Resource image &&
+                image.Kind == "DDS" && imageFormats.ContainsKey(image) && paths.ContainsKey(image))
+                yield return (image, link);
     }
 
     internal IEnumerable<string> LinkedTextures(Resource mesh, HashSet<Resource> selected, HashSet<Resource> excluded)
@@ -94,7 +146,9 @@ internal sealed partial class Package
             if (link.Property == null)
             {
                 if (link.Material == null) { yield return link.Detail; continue; }
-                yield return $"{link.Use} · #{link.Material.Index} {ObjectName(link.Material)}";
+                string choice = excluded.Contains(link.Material) ? "Excluded by you" :
+                    selected.Contains(link.Material) ? "In ZIP" : "Available";
+                yield return $"{link.Use} · #{link.Material.Index} {ObjectName(link.Material)} · {choice}";
                 if (i + 1 == links.Count || links[i + 1].Property == null)
                     yield return relationshipLimited || !CompleteReferences(link.Material)
                         ? "Texture links not confirmed." : "No texture properties.";
@@ -102,7 +156,8 @@ internal sealed partial class Package
             }
             if (link.Texture == null) { yield return link.Detail; continue; }
             var image = TextureImage(link.Texture);
-            string state = image == null ? "No separate image confirmed" :
+            string state = excluded.Contains(link.Material) ? "Material excluded" :
+                image == null ? "No separate image confirmed" :
                 !image.CanExport ? "No valid byte range" :
                 !imageFormats.TryGetValue(image, out string format) ? image.Kind + " · BIN only" :
                 format + " · " + (selected.Contains(image) ? "In ZIP" :
@@ -139,8 +194,8 @@ internal sealed partial class Package
             return null;
         }
         string Label(Resource r) => ObjectName(r) + " [#" + r.Index + "]";
-        string Missing(string reference) => reference == null ? "Explicit null" :
-            reference.Length == 0 ? "Not assigned" : "Unresolved local reference";
+        static string Missing(string reference) => reference == null ? "Explicit null" :
+            reference.Length == 0 ? "Not assigned" : "Unresolved";
         int steps = 65536, textBudget = 2 * 1024 * 1024;
         bool Step()
         {
@@ -170,9 +225,10 @@ internal sealed partial class Package
                 bool repeated = property.Skip(1).Any();
                 var texture = repeated ? null : Resolve(checksum, 3);
                 if (repeated) relationshipPartial = true;
+                string missing = repeated ? "Unresolved" : texture == null ? Missing(checksum) : null;
                 string detail = "Material: " + Label(material) + " · " + property.Key + ": " +
-                    (repeated ? "Repeated property; binding not confirmed" : texture == null ? Missing(checksum) : Label(texture));
-                Add((null, material, texture, null, property.Key, detail, null), material, texture);
+                    (repeated ? "Repeated property; binding not confirmed" : missing ?? Label(texture));
+                Add((null, material, texture, null, property.Key, detail, null, missing, default), material, texture);
             }
         }
 
@@ -184,20 +240,28 @@ internal sealed partial class Package
             primary.Value("root") == "CustomAssetMetaData" && (primary.Value("assetType") is "Road" or "Prop")
             ? Resolve(primary.Value("assetRef"), 1) : null;
         var ground = primary?.Value("assetType") == "Road" ? asset : null;
-        // Assign renderer roles only for a confirmed main prop and its distinct LOD object.
-        Resource lod = null;
-        if (asset != null && ground == null && asset.Warning == null && CompleteReferences(asset))
+        var roles = new Dictionary<Resource, string>();
+        void Mark(Resource item, string role)
         {
-            var props = components[asset.Index.Value].Where(c => c.Name == "PropInfo").Take(2).ToArray();
-            if (props.Length == 1 && CompleteReferences(props[0]))
-            {
-                var fields = References(props[0], "lodObject").Take(2).ToArray();
-                if (fields.Length == 1 && Resolve(fields[0][2], 1) is Resource target &&
-                    target != asset && target.Warning == null && CompleteReferences(target)) lod = target;
-                else if (fields.Length > 0) relationshipPartial = true;
-            }
-            else relationshipPartial = true;
+            roles[item] = roles.TryGetValue(item, out var old) && old != role ? null : role;
         }
+        foreach (var source in Records.Where(r => Valid(r, 1) && Unique(r) && r.Warning == null && CompleteReferences(r)))
+        {
+            var owners = components[source.Index.Value].Where(c =>
+                c.Name is "BuildingInfo" or "BuildingInfoSub" or "VehicleInfo" or "VehicleInfoSub" ||
+                (c.Name == "PropInfo" && source == asset && ground == null)).Take(2).ToArray();
+            if (owners.Length == 0) continue;
+            if (owners.Length != 1 || !CompleteReferences(owners[0])) { relationshipPartial = true; continue; }
+            var fields = References(owners[0], "lodObject").Take(2).ToArray();
+            if (fields.Length == 0) continue;
+            if (fields.Length != 1 || Resolve(fields[0][2], 1) is not Resource target ||
+                target == source || target.Warning != null || !CompleteReferences(target))
+            { relationshipPartial = true; continue; }
+            Mark(source, "DETAIL");
+            Mark(target, "LOD");
+            lodObjects.Add((source.Index.Value, target.Index.Value));
+        }
+        lodObjects.RemoveAll(p => roles[Records[p.Detail]] != "DETAIL" || roles[Records[p.Lod]] != "LOD");
         bool IsNetwork(Resource r) => r != null && components[r.Index.Value].Any(c => c.Name == "NetInfo");
         if (IsNetwork(ground))
         {
@@ -214,18 +278,22 @@ internal sealed partial class Package
             }
         }
 
-        void Model(Resource source, string slot, string meshRef, string materialRef, bool road = true)
+        void Model(Resource source, string slot, string meshRef, string materialRef, string role, int? materialSlot = 0, bool road = true)
         {
             if (!Step()) return;
             var mesh = Resolve(meshRef, 4);
             var material = Resolve(materialRef, 2);
             if (mesh == null && material == null) return;
             string prefix = elevations.TryGetValue(source, out string elevation) && elevation != null ? elevation + " · " : "";
-            string use = prefix + ObjectName(source) + " · " + slot;
-            string shortUse = road ? prefix + slot : use;
+            string label = slot + (road || materialSlot == null ? "" : $" · Material[{materialSlot}]") +
+                (role == null ? "" : " · " + role);
+            string use = prefix + ObjectName(source) + " · " + label;
+            string shortUse = road ? prefix + label : use;
+            var model = (source.Index, slot, role, materialSlot);
+            string missing = material == null ? Missing(materialRef) : null;
             string path = use + " [#" + source.Index + "] · Mesh: " + (mesh == null ? Missing(meshRef) : Label(mesh)) +
-                " · Material: " + (material == null ? Missing(materialRef) : Label(material));
-            Add((mesh, material, null, use, null, path, shortUse), mesh, material);
+                " · Material: " + (missing ?? Label(material));
+            Add((mesh, material, null, use, null, path, shortUse, missing, model), mesh, material);
             if (material == null || !relationships.TryGetValue(material, out var links)) return;
             // Direct material bindings precede model uses in the same list. Never rescan model uses.
             foreach (var edge in links.TakeWhile(b => b.Use == null))
@@ -233,11 +301,11 @@ internal sealed partial class Package
                 if (!Step()) break;
                 if (edge.Texture == null)
                 {
-                    if (mesh != null) Add((mesh, material, null, use, edge.Property, edge.Detail, shortUse), mesh);
+                    if (mesh != null) Add((mesh, material, null, use, edge.Property, edge.Detail, shortUse, edge.Missing, model), mesh);
                     continue;
                 }
                 Add((mesh, material, edge.Texture, use, edge.Property,
-                    path + " · " + edge.Property + ": " + Label(edge.Texture), shortUse), mesh, edge.Texture);
+                    path + " · " + edge.Property + ": " + Label(edge.Texture), shortUse, null, model), mesh, edge.Texture);
             }
         }
         foreach (var source in Records.Where(r => Valid(r, 1) && Unique(r)))
@@ -249,8 +317,8 @@ internal sealed partial class Package
                 foreach (var model in References(net[0], "model"))
                 {
                     if (relationshipLimited) break;
-                    Model(source, model[1] + " · DETAIL", model[2], model[3]);
-                    Model(source, model[1] + " · LOD", model[4], model[5]);
+                    Model(source, model[1], model[2], model[3], "DETAIL");
+                    Model(source, model[1], model[4], model[5], "LOD");
                 }
             else if (net.Length > 0) relationshipPartial = true;
             if (source.Warning != null) { relationshipPartial = true; continue; }
@@ -263,12 +331,15 @@ internal sealed partial class Package
                 Render(renderer, renderer.Value("mesh"));
             void Render(Resource renderer, string mesh)
             {
-                string role = lod == null ? "" : source == lod ? " · LOD" : source == asset ? " · DETAIL" : "";
+                roles.TryGetValue(source, out string role);
+                string rendererId = $"{renderer.Name} @{renderer.Offset}";
+                int slot = 0;
                 foreach (var reference in References(renderer, "renderer"))
                 {
                     if (relationshipLimited) break;
-                    Model(source, renderer.Name + " · " + reference[1] + role, mesh ?? "", reference[2], road: false);
+                    Model(source, rendererId, mesh ?? "", reference[2], role, slot++, false);
                 }
+                if (slot == 0) Model(source, rendererId, mesh ?? "", "", role, null, false);
             }
         }
         if (tracks.Count != 0)
@@ -289,8 +360,8 @@ internal sealed partial class Package
                 var road = roads[t.Variant];
                 if (t.Owner != userData || !roads.Contains("Ground") || road.Count() != 1)
                 { relationshipPartial = true; continue; }
-                Model(road.First(), $"Track[{t.Index}] · DETAIL", t.Mesh, t.Material);
-                Model(road.First(), $"Track[{t.Index}] · LOD", t.LodMesh, t.LodMaterial);
+                Model(road.First(), $"Track[{t.Index}]", t.Mesh, t.Material, "DETAIL");
+                Model(road.First(), $"Track[{t.Index}]", t.LodMesh, t.LodMaterial, "LOD");
             }
             tracks.Clear();
         }

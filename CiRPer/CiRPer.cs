@@ -22,11 +22,15 @@ internal sealed class CiRPer : Form
         Application.Run(new CiRPer { Icon = icon });
     }
 
-    private static readonly Color Canvas = ColorTranslator.FromHtml("#181818");
-    private static readonly Color Surface = ColorTranslator.FromHtml("#252525");
-    private static readonly Color Headings = ColorTranslator.FromHtml("#303030");
+    private static readonly Color Canvas = ColorTranslator.FromHtml("#131415");
+    private static readonly Color Surface = ColorTranslator.FromHtml("#222527");
+    private static readonly Color Headings = ColorTranslator.FromHtml("#2C2F31");
+    private static readonly Color Accent = ColorTranslator.FromHtml("#87DFCF");
     private static readonly Color Primary = ColorTranslator.FromHtml("#EEEEEE");
     private static readonly Color Secondary = ColorTranslator.FromHtml("#AAAAAA");
+    private static readonly Color ZipAccent = ColorTranslator.FromHtml("#8DDFCF");
+    private static readonly Color ZipMuted = ColorTranslator.FromHtml("#B0BAC1");
+    private static readonly Color ZipWhite = ColorTranslator.FromHtml("#F1F4F5");
     private static readonly Color Teal = ColorTranslator.FromHtml("#21665F");
     private static readonly Color Warning = ColorTranslator.FromHtml("#F07860");
     private static readonly Color Normal = ColorTranslator.FromHtml("#79C784");
@@ -48,9 +52,28 @@ internal sealed class CiRPer : Form
         AutoEllipsis = true, UseMnemonic = false };
     private readonly Label counter = new() { AutoSize = true, ForeColor = Secondary, Margin = new Padding(6, 3, 0, 0) };
     private readonly Button open = ActionButton("Open CRP", Headings);
-    private readonly Button export = ActionButton("Export Selected to ZIP", Teal);
+    private readonly Button export = ActionButton("Export Selected to ZIP", Accent);
+    private readonly CheckBox obj = new() { Text = "ADD OBJ" };
+    private readonly CheckBox json = new() { Text = "ADD MATERIAL INFO (JSON)" };
+    private readonly Button zipTab = ActionButton("ZIP Contents   (0)", Surface);
+    private readonly ListBox contents = new() { Dock = DockStyle.Fill, DrawMode = DrawMode.OwnerDrawVariable,
+        IntegralHeight = false, BackColor = Surface, ForeColor = Primary, BorderStyle = BorderStyle.None,
+        AccessibleName = "ZIP contents", AccessibleDescription = "Press Enter on an excluded file to allow automatic inclusion." };
+    private readonly Label zipName = new() { Dock = DockStyle.Top, Height = 40, AutoEllipsis = true,
+        TextAlign = ContentAlignment.BottomLeft, UseMnemonic = false };
+    private readonly Label planned = new() { Dock = DockStyle.Bottom, Height = 64, ForeColor = ZipWhite,
+        Text = "Planned files", TextAlign = ContentAlignment.MiddleLeft };
+    private Package.ZipPlan plan;
+    private readonly Button file = ActionButton("File preview", Surface);
+    private readonly TableLayoutPanel start = new() { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 1, BackColor = Surface };
+    private readonly Button detailTab = ActionButton("Details", Surface);
+    private readonly Panel zip = new() { Dock = DockStyle.Fill, Visible = false };
+    private readonly Panel preview = new() { Dock = DockStyle.Fill, Visible = false, AutoScroll = true };
+    private readonly PictureBox picture = new() { Dock = DockStyle.Top, Height = 216, SizeMode = PictureBoxSizeMode.Zoom };
+    private readonly Label totals = new() { Dock = DockStyle.Top, Height = 33, ForeColor = ZipMuted,
+        TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
     private readonly FlowLayoutPanel tools = new() { Dock = DockStyle.Fill, WrapContents = false, AutoScroll = true };
-    private readonly HashSet<Resource> selected = new(), manual = new(), excluded = new(), linked = new();
+    private readonly HashSet<Resource> selected = new(), manual = new(), excluded = new();
     private readonly HashSet<int> expandable = new(), expanded = new();
     private List<Resource> matches = new(), shown = new();
     private Package package;
@@ -116,45 +139,64 @@ internal sealed class CiRPer : Form
         BackColor = Canvas;
         ForeColor = Primary;
         MinimumSize = new Size(850, 530);
-        ClientSize = new Size(1180, 730);
+        ClientSize = new Size(1560, 830);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14, 8, 14, 8),
             ColumnCount = 1, RowCount = 5 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        foreach (int height in new[] { 80, 84, 55, 0, 32 })
+        foreach (int height in new[] { 80, 78, 51, 0, 32 })
             layout.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
-        var title = new TableLayoutPanel { ColumnCount = 3, RowCount = 1, Dock = DockStyle.Fill,
+        var title = new TableLayoutPanel { ColumnCount = 4, RowCount = 1, Dock = DockStyle.Fill,
             Margin = new Padding(3, 0, 3, 0) };
         title.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         title.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         title.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        title.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         title.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        const string subtitle = "— Cities: Skylines CRP inspector & extractor";
+        var parts = new (string Text, string Ink)[]
+        {
+            ("Cities: Skylines", "#B0BAC1"), ("CRP", "#C4C4C4"),
+            ("inspector", "#FF656A"), ("·", "#829398"),
+            ("extractor", "#4FD1AB"), ("·", "#829398"), ("reader", "#72B6EF")
+        };
+        string subtitle = string.Join(" ", parts.Select(p => p.Text));
         var brand = new Panel { Dock = DockStyle.Fill, Margin = new Padding(3, 0, 3, 0),
             AccessibleRole = AccessibleRole.StaticText, AccessibleName = Text + " " + subtitle };
 
-        // Place both outlines on baseline zero. Size by visible bounds, not point size.
-        GraphicsPath Outline(string text, FontStyle style)
+        var wordmark = new Bitmap(typeof(CiRPer), "CiRPer.Logo.png");
+        // Build the regular text once. All runs share a baseline and scale independently of the bitmap.
+        using var inter = new Font("Inter", Font.Size, FontStyle.Regular);
+        var family = inter.Name == "Inter" ? inter.FontFamily : Font.FontFamily;
+        using var format = StringFormat.GenericTypographic;
+        float em = family.GetEmHeight(FontStyle.Regular), pen = 0;
+        var runs = parts.Select(part =>
         {
-            using var format = StringFormat.GenericTypographic;
-            var family = Font.FontFamily;
             var path = new GraphicsPath();
-            path.AddString(text, family, (int)style, family.GetEmHeight(style),
-                new PointF(0, -family.GetCellAscent(style)), format);
-            return path;
-        }
-        var word = Outline(Text, FontStyle.Bold);
-        var caption = Outline(subtitle, FontStyle.Regular);
-        var a = word.GetBounds();
-        var b = caption.GetBounds();
+            path.AddString(part.Text, family, (int)FontStyle.Regular, em, new PointF(pen, 0), format);
+            var bounds = path.GetBounds();
+            pen = bounds.Right + em / 4;
+            return (Path: path, Bounds: bounds, Brush: new SolidBrush(ColorTranslator.FromHtml(part.Ink)));
+        }).ToArray();
+        const int breakAt = 2; // After CRP.
+        float inkTop = runs.Min(r => r.Bounds.Top);
+        float inkHeight = runs.Max(r => r.Bounds.Bottom) - inkTop;
+        float fullWidth = runs.Last().Bounds.Right - runs[0].Bounds.Left;
+        float stackedWidth = Math.Max(runs[breakAt - 1].Bounds.Right - runs[0].Bounds.Left,
+            runs.Last().Bounds.Right - runs[breakAt].Bounds.Left);
         Icon logo = null;
         uint frame = 0;
-        brand.Disposed += (_, _) => { logo?.Dispose(); word.Dispose(); caption.Dispose(); };
+        brand.Disposed += (_, _) =>
+        {
+            logo?.Dispose();
+            wordmark.Dispose();
+            foreach (var run in runs) { run.Path.Dispose(); run.Brush.Dispose(); }
+        };
         brand.Resize += (_, _) => brand.Invalidate();
         brand.Paint += (_, e) =>
         {
             var g = e.Graphics;
             float scale = g.DpiY / 96f;
-            int side = (int)Math.Round(64 * scale);
+            int side = Math.Min((int)Math.Round(64 * scale), Math.Min(brand.Width, brand.Height));
+            if (side <= 0) return;
             uint size = side <= 64 ? 64u : side <= 128 ? 128u : 256u;
             if (frame != size)
             {
@@ -171,38 +213,55 @@ internal sealed class CiRPer : Form
                 else logo = (Icon)Icon.Clone();
                 frame = size;
             }
-            g.DrawIcon(logo, new Rectangle(0, 0, side, side));
+            int y = (brand.Height - side) / 2;
+            g.DrawIcon(logo, new Rectangle(0, y, side, side));
             float gap = 12 * scale;
             float width = brand.ClientSize.Width - side - 2 * gap - 1;
             if (width <= 0) return;
-            float fit = Math.Min(1f, width / (side * a.Width / a.Height + side * 0.5f * b.Width / b.Height));
-            var state = g.Save();
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            float x = side + gap;
-            void Draw(GraphicsPath path, RectangleF bounds, float height, Color color)
+            float logoWidth = side * (float)wordmark.Width / wordmark.Height;
+            // Keep the full logo until even two lines cannot fit at 20 logical pixels.
+            float threshold = 20 * scale / inkHeight;
+            bool wrap = logoWidth + fullWidth * threshold > width;
+            if (wrap) logoWidth *= Math.Min(1f, width / (logoWidth + stackedWidth * threshold));
+            float logoHeight = logoWidth * wordmark.Height / wordmark.Width;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(wordmark, side + gap, y + (side - logoHeight) / 2, logoWidth, logoHeight);
+
+            float x = side + 2 * gap + logoWidth;
+            float lineGap = wrap ? side / 16f : 0;
+            float k = Math.Min((side - lineGap) / (2 * inkHeight),
+                (width - logoWidth) / (wrap ? stackedWidth : fullWidth));
+            void Draw(int from, int to, float top)
             {
-                float k = fit * height / bounds.Height;
-                using var transform = new Matrix(k, 0, 0, k, x - k * bounds.Left, side);
-                using var brush = new SolidBrush(color);
-                g.Transform = transform;
-                g.FillPath(brush, path);
-                x += k * bounds.Width + gap;
+                var state = g.Save();
+                g.TranslateTransform(x - k * runs[from].Bounds.Left, top - k * inkTop);
+                g.ScaleTransform(k, k);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                for (int i = from; i < to; i++) g.FillPath(runs[i].Brush, runs[i].Path);
+                g.Restore(state);
             }
-            Draw(word, a, side, Color.FromArgb(198, 198, 198));
-            Draw(caption, b, side * 0.5f, Secondary);
-            g.Restore(state);
+            if (wrap)
+            {
+                float middle = y + side / 2f;
+                Draw(0, breakAt, middle - lineGap / 2 - k * inkHeight);
+                Draw(breakAt, runs.Length, middle + lineGap / 2);
+            }
+            else Draw(0, runs.Length, y + side - k * inkHeight);
         };
         title.Controls.Add(brand, 0, 0);
-        open.Anchor = export.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
-        open.Margin = export.Margin = new Padding(3, 0, 3, 0);
+        open.Anchor = AnchorStyles.Left;
         title.Controls.Add(open, 1, 0);
-        title.Controls.Add(export, 2, 0);
+        foreach (string caption in new[] { "Open Asset Folder", "Open ZIP" })
+        {
+            var input = ActionButton(caption, Headings);
+            input.Anchor = AnchorStyles.Left;
+            input.Enabled = false;
+            title.Controls.Add(input, title.Controls.Count, 0);
+        }
         layout.Controls.Add(title, 0, 0);
         header.AccessibleName = "Package information";
-        const string prompt = "Drop a local CRP file here or use the Open CRP button.";
-        header.Text = prompt + "\nInspection does not run the game or asset code. " +
-            "Click a name to see details. Use the checkboxes or the Space key to select resources for export.";
-        header.AllowDrop = true;
+        header.Text = "No CRP open";
+        AllowDrop = true;
         string DropPath(DragEventArgs e)
         {
             if (busy || (e.AllowedEffect & DragDropEffects.Copy) == 0 ||
@@ -212,15 +271,35 @@ internal sealed class CiRPer : Form
         }
         void DragCrp(object sender, DragEventArgs e) =>
             e.Effect = DropPath(e) != null ? DragDropEffects.Copy : DragDropEffects.None;
-        header.DragEnter += DragCrp;
-        header.DragOver += DragCrp;
-        header.DragDrop += async (_, e) =>
+        DragEnter += DragCrp;
+        DragOver += DragCrp;
+        DragDrop += async (_, e) =>
         {
             string path = DropPath(e);
-            e.Effect = DragDropEffects.None; // Do not insert dropped data into the RichTextBox.
+            e.Effect = DragDropEffects.None;
             if (path != null) await LoadFile(path);
         };
-        layout.Controls.Add(header, 0, 1);
+        file.Dock = DockStyle.Right;
+        var summaryBar = new Panel { Dock = DockStyle.Fill };
+        summaryBar.Controls.Add(header);
+        summaryBar.Controls.Add(file);
+        layout.Controls.Add(summaryBar, 0, 1);
+
+        var options = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, AutoScroll = true };
+        options.Controls.Add(new Label { Text = "Export options", AutoSize = true, Margin = new Padding(3, 8, 12, 0) });
+        foreach (var option in new[] { obj, new CheckBox { Text = "ADD FBX", Enabled = false }, json,
+            new CheckBox { Text = "ADD TEXTURE MAPS", Enabled = false } })
+        {
+            option.AutoSize = true;
+            option.Margin = new Padding(6, 7, 12, 0);
+            options.Controls.Add(option);
+        }
+        export.ForeColor = Canvas;
+        export.Dock = DockStyle.Right;
+        var outputBar = new Panel { Dock = DockStyle.Fill };
+        outputBar.Controls.Add(options);
+        outputBar.Controls.Add(export);
+        layout.Controls.Add(outputBar, 0, 2);
         filter.Items.AddRange(new[] { "All", "Needs review", "Meshes", "Textures", "Materials",
             "Index", "Objects", "Metadata", "Files", "PE / .NET" });
         filter.SelectedItem = "All";
@@ -240,43 +319,130 @@ internal sealed class CiRPer : Form
         var none = ActionButton("Deselect All", Headings);
         tools.Controls.AddRange(new Control[] { filter, new Label { Text = "Search", ForeColor = Secondary, AutoSize = true,
             Margin = new Padding(8, 7, 0, 0) }, search, all, none, counter });
-        layout.Controls.Add(tools, 0, 2);
-        var split = new SplitContainer { Dock = DockStyle.Fill, Size = new Size(1100, 450),
-            SplitterWidth = 6, SplitterDistance = 747, Panel1MinSize = 350, Panel2MinSize = 210, BackColor = Canvas };
+        tools.Dock = DockStyle.Top;
+        tools.Height = 50;
+        var split = new SplitContainer { Dock = DockStyle.Fill, Size = new Size(1500, 530),
+            SplitterWidth = 6, SplitterDistance = 975, Panel1MinSize = 350, Panel2MinSize = 235, BackColor = Canvas };
         BuildGrid();
-        foreach (var control in new Control[] { header, details, search, filter, tools }.Concat(grid.Controls.OfType<ScrollBar>()))
+        foreach (var control in new Control[] { header, details, search, filter, tools, contents, options }.Concat(grid.Controls.OfType<ScrollBar>()))
             control.HandleCreated += (_, _) => SetWindowTheme(control.Handle, "DarkMode_Explorer", null);
         split.Panel1.Controls.Add(grid);
-        split.Panel2.Padding = new Padding(11, 6, 5, 6);
+        split.Panel1.Controls.Add(tools);
+        tools.Visible = false;
+        var invite = new FlowLayoutPanel { Anchor = AnchorStyles.None, AutoSize = true, FlowDirection = FlowDirection.TopDown };
+        invite.Controls.Add(new Label { Text = "Drop a CRP here", AutoSize = true, Anchor = AnchorStyles.None });
+        var browse = ActionButton("Open CRP", Accent);
+        browse.ForeColor = Canvas;
+        browse.Anchor = AnchorStyles.None;
+        browse.Click += async (_, _) => { if (!busy) await LoadFile(); };
+        invite.Controls.Add(browse);
+        start.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        start.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        start.Controls.Add(invite);
+        split.Panel1.Controls.Add(start);
+        start.BringToFront();
+        split.Panel2.Padding = new Padding(11, 0, 5, 6);
         split.Panel2.BackColor = Surface;
         details.AccessibleName = "Resource details";
-        details.Text = "Resource details";
-        split.Panel2.Controls.Add(details);
+        details.Text = "Select a record to see its content, relationships and export options.";
+        var review = ActionButton("Review ZIP contents", Accent);
+        review.ForeColor = Canvas;
+        review.Dock = DockStyle.Bottom;
+        var detailPage = new Panel { Dock = DockStyle.Fill };
+        detailPage.Controls.Add(details);
+        detailPage.Controls.Add(review);
+        var tabs = new TableLayoutPanel { Dock = DockStyle.Top, Height = 49, ColumnCount = 2, RowCount = 1 };
+        tabs.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
+        tabs.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
+        tabs.Padding = zip.Padding = new Padding(20, 0, 31, 0);
+        var tabFont = new Font(family.IsStyleAvailable(FontStyle.Bold) ? family : Font.FontFamily, 12, FontStyle.Bold);
+        tabs.Font = planned.Font = tabFont;
+        tabs.Disposed += (_, _) => tabFont.Dispose();
+        foreach (var tab in new[] { detailTab, zipTab })
+        {
+            tab.Dock = DockStyle.Fill;
+            tab.AutoSize = false;
+            tab.AutoEllipsis = true;
+            tab.Padding = tab.Margin = System.Windows.Forms.Padding.Empty;
+            tab.TextAlign = ContentAlignment.MiddleLeft;
+            tab.Paint += (_, e) =>
+            {
+                if (tab.ForeColor != ZipAccent) return;
+                int h = Math.Max(1, 3 * tab.DeviceDpi / 96);
+                using var brush = new SolidBrush(ZipAccent);
+                e.Graphics.FillRectangle(brush, 0, tab.Height - h, Math.Min(tab.Width, 180 * tab.DeviceDpi / 96), h);
+            };
+            tabs.Controls.Add(tab);
+        }
+        ConfigureZip(family, tabs.Font.FontFamily);
+        var info = new Label { Dock = DockStyle.Top, Height = 62, AutoEllipsis = true, UseMnemonic = false };
+        var inspect = ActionButton("Inspect CRP", Accent);
+        inspect.ForeColor = Canvas;
+        inspect.Dock = DockStyle.Top;
+        preview.Controls.Add(inspect);
+        preview.Controls.Add(picture);
+        preview.Controls.Add(info);
+        split.Panel2.Controls.AddRange(new Control[] { detailPage, zip, preview, tabs });
         layout.Controls.Add(split, 0, 3);
         layout.Controls.Add(status, 0, 4);
         Controls.Add(layout);
 
+        detailTab.Click += (_, _) => View(details);
+        review.Click += (_, _) => View(zip);
+        zipTab.Click += (_, _) => View(zip);
+        file.Click += (_, _) =>
+        {
+            if (package == null || busy || preview.Visible) return;
+            picture.Image = package.Thumbnail();
+            info.Text = $"{Clean(package.FileName)}\n{Clean(package.Main)} · CRP v{package.Version} · {package.Records.Count} records" +
+                (picture.Image == null ? "\nNo verified preview available" : "");
+            View(preview);
+        };
+        picture.Disposed += (_, _) => picture.Image?.Dispose();
+        inspect.Click += (_, _) => { View(details); grid.Focus(); };
+        View(details);
+        obj.CheckedChanged += (_, _) => Replan();
+        json.CheckedChanged += (_, _) => Replan();
+        DpiChanged += (_, _) => FitColumns();
         open.Click += async (_, _) => await LoadFile();
         export.Click += async (_, _) => await SaveZip();
         FormClosing += (_, e) => { if (busy && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
         filter.SelectedIndexChanged += (_, _) => ShowRows();
         search.TextChanged += (_, _) => ShowRows();
+        void SelectMatches(bool models)
+        {
+            if (busy || package == null) return;
+            foreach (var item in matches)
+                if ((!models || (item.Layer == "record" && item.Type == 4)) && item.CanExport && !excluded.Contains(item))
+                    manual.Add(item);
+            RebuildSelection();
+        }
+        var choices = new ContextMenuStrip { BackColor = Surface, ForeColor = Primary, ShowImageMargin = false };
+        choices.Items.Add("Select All Models", null, (_, _) => SelectMatches(true));
+        choices.Items.Add("Select All Resources", null, (_, _) => SelectMatches(false));
+        all.Disposed += (_, _) => choices.Dispose();
         all.Click += (_, _) =>
         {
-            foreach (var item in matches.Where(x => x.CanExport))
-            {
-                manual.Add(item);
-                excluded.Remove(item);
-            }
-            RebuildSelection();
+            if (filter.SelectedItem is "All" && string.IsNullOrWhiteSpace(search.Text))
+                choices.Show(all, 0, all.Height);
+            else SelectMatches(false);
         };
-        none.Click += (_, _) => { ClearSelection(); UpdateCount(); Describe(); };
+        none.Click += (_, _) => { ClearSelection(); RebuildSelection(); };
         ResumeLayout(true);
-        header.Select(0, prompt.Length);
-        using (var large = new Font(Font.FontFamily, 19f)) header.SelectionFont = large;
-        header.Select(0, 0);
+        FitColumns();
         UpdateCount();
         Message("Offline   ·   Read-only CRP inspection   ·   Maximum file size 256 MiB");
+    }
+
+    private void View(Control page)
+    {
+        details.Parent.Visible = page == details;
+        zip.Visible = page == zip;
+        preview.Visible = page == preview;
+        detailTab.ForeColor = page == details ? ZipAccent : ZipMuted;
+        zipTab.ForeColor = page == zip ? ZipAccent : ZipMuted;
+        if (page == zip) ShowPlan();
+        if (page != preview) { picture.Image?.Dispose(); picture.Image = null; }
     }
 
     private void BuildGrid()
@@ -303,16 +469,15 @@ internal sealed class CiRPer : Form
         grid.RowTemplate.Height = 27;
         grid.DefaultCellStyle.SelectionBackColor = ColorTranslator.FromHtml("#053330");
         grid.DefaultCellStyle.SelectionForeColor = Primary;
-        grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "ZIP", Width = 44, ThreeState = false, FlatStyle = FlatStyle.Flat });
-        foreach (var column in new[] { ("Name", 220), ("Type", 158), ("Used by", 240), ("Bytes", 105) })
-            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = column.Item1, Width = column.Item2,
-                SortMode = DataGridViewColumnSortMode.NotSortable });
-        grid.Columns[1].AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
-        grid.Columns[1].MinimumWidth = 100;
+        grid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
+        grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "ZIP", ThreeState = false,
+            FlatStyle = FlatStyle.Flat, SortMode = DataGridViewColumnSortMode.NotSortable });
+        foreach (string column in new[] { "Name", "Type", "Used by", "Bytes" })
+            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = column, SortMode = DataGridViewColumnSortMode.NotSortable });
         grid.Columns[4].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
         grid.CellValueNeeded += (_, e) =>
         {
-            if (e.RowIndex < 0 || e.RowIndex >= shown.Count) return;
+            if (package == null || e.RowIndex < 0 || e.RowIndex >= shown.Count) return;
             var row = shown[e.RowIndex];
             e.Value = e.ColumnIndex switch
             {
@@ -326,7 +491,7 @@ internal sealed class CiRPer : Form
         };
         grid.CellFormatting += (_, e) =>
         {
-            if (e.RowIndex < 0 || e.RowIndex >= shown.Count) return;
+            if (package == null || e.RowIndex < 0 || e.RowIndex >= shown.Count) return;
             var row = shown[e.RowIndex];
             Color ink = AssessmentColor(row);
             e.CellStyle.ForeColor = ink;
@@ -366,6 +531,12 @@ internal sealed class CiRPer : Form
             e.SuppressKeyPress = true;
             Toggle(grid.CurrentCell?.RowIndex ?? -1);
         };
+    }
+
+    private void FitColumns()
+    {
+        grid.Columns[0].MinimumWidth = 18 * grid.DeviceDpi / 96 + 8;
+        grid.AutoResizeColumns(DataGridViewAutoSizeColumnsMode.AllCells);
     }
 
     private static string Clean(string s)
@@ -408,15 +579,19 @@ internal sealed class CiRPer : Form
         status.Text = Clean(value);
     }
 
+    private string DefaultZipName => package == null ? "" : System.IO.Path.ChangeExtension(package.FileName, ".zip");
+
     private void UpdateCount()
     {
         tools.Enabled = package != null && !busy;
-        open.Enabled = grid.Enabled = !busy;
+        open.Enabled = grid.Enabled = start.Enabled = !busy;
+        file.Enabled = obj.Enabled = json.Enabled = package != null && !busy;
+        contents.Enabled = !busy;
         export.Enabled = selected.Count > 0 && !busy;
         int hidden = selected.Count == 0 ? 0 : selected.Count - shown.Count(selected.Contains);
         counter.Text = $"Results  {matches.Count:N0}     Selected resources  {selected.Count:N0}" +
             (hidden == 0 ? "" : $"  ({hidden:N0} hidden)") +
-            $"\nDDS linked to selected meshes  {linked.Count:N0}     Select All includes collapsed results.";
+            $"\nMaterials  {selected.Count(r => r.Type == 2)}     DDS  {selected.Count(r => r.Kind == "DDS" && r.Layer == "file")}";
         grid.Invalidate();
     }
 
@@ -425,20 +600,176 @@ internal sealed class CiRPer : Form
         manual.Clear();
         excluded.Clear();
         selected.Clear();
-        linked.Clear();
     }
 
     private void RebuildSelection()
     {
         selected.Clear();
         selected.UnionWith(manual);
-        linked.Clear();
-        foreach (var mesh in manual.Where(r => r.Type == 4))
-            foreach (var link in package.LinkedDds(mesh))
-                if (!excluded.Contains(link.Image)) linked.Add(link.Image);
-        selected.UnionWith(linked);
+        package.IncludeLinks(manual, selected, excluded);
+        Replan();
         UpdateCount();
         Describe();
+    }
+
+    private void Replan()
+    {
+        if (package == null) return;
+        plan = new Package.ZipPlan(package, selected, manual, excluded, obj.Checked, json.Checked);
+        zipTab.Text = $"ZIP Contents   ({plan.Count:N0})";
+        ShowPlan();
+    }
+
+    private sealed class ZipLine(string name, string kind, string note = null, Resource omitted = null)
+    {
+        internal readonly string Name = name, Kind = kind, Note = note;
+        internal readonly Resource Omitted = omitted;
+        public override string ToString() => Name + "  " + Kind;
+    }
+
+    private void ConfigureZip(FontFamily family, FontFamily headingFamily)
+    {
+        zip.Controls.AddRange(new Control[] { contents, planned, totals, zipName });
+        var nameFont = new Font(headingFamily, 14.25f, FontStyle.Bold);
+        var countFont = new Font(family, 11.25f);
+        var listFont = new Font(family, 11);
+        zipName.Font = nameFont;
+        zipName.ForeColor = ZipWhite;
+        totals.Font = countFont;
+        contents.Font = listFont;
+        var bold = new Font(headingFamily, 11, FontStyle.Bold);
+        var small = new Font(family, 10.5f);
+        var tip = new ToolTip();
+        var text = ColorTranslator.FromHtml("#D6DCDF");
+        var amber = ColorTranslator.FromHtml("#EFD3A0");
+        var background = new SolidBrush(Surface);
+        var rule = new Pen(ColorTranslator.FromHtml("#3C4346"));
+        var edge = new Pen(ColorTranslator.FromHtml("#4A5054"));
+        var button = new SolidBrush(ColorTranslator.FromHtml("#303437"));
+        zip.Disposed += (_, _) =>
+        {
+            nameFont.Dispose(); countFont.Dispose(); listFont.Dispose();
+            bold.Dispose(); small.Dispose(); tip.Dispose();
+            background.Dispose(); rule.Dispose(); edge.Dispose(); button.Dispose();
+        };
+        int Px(int n) => n * contents.DeviceDpi / 96;
+        planned.Paint += (_, e) =>
+        {
+            if (plan != null) TextRenderer.DrawText(e.Graphics, plan.Count.ToString("N0"), planned.Font,
+                planned.ClientRectangle, ZipAccent, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        };
+        contents.MeasureItem += (_, e) =>
+        {
+            var line = e.Index >= 0 && e.Index < contents.Items.Count ? (ZipLine)contents.Items[e.Index] : null;
+            e.ItemHeight = Math.Min(255, Px(line?.Omitted != null ? 36 : line != null && line.Kind == null && e.Index > 0 ? 64 : 30));
+        };
+        contents.DpiChangedAfterParent += (_, _) => ShowPlan();
+        Rectangle RestoreBox(Rectangle r) => new(r.Right - Px(118), r.Top + 1, Px(115), r.Height - 3);
+        contents.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0 || e.Index >= contents.Items.Count) return;
+            var line = (ZipLine)contents.Items[e.Index];
+            var r = e.Bounds;
+            var g = e.Graphics;
+            g.FillRectangle(background, r);
+            bool section = line.Name is "resources/" or "derived/";
+            bool heading = line.Kind == null;
+            bool indent = !section && !heading && line.Kind != "Generated" && line.Omitted == null;
+            if (heading) r = Rectangle.FromLTRB(r.Left, r.Bottom - Px(30), r.Right, r.Bottom);
+            if (section) g.DrawLine(rule, r.Left, r.Top, r.Right, r.Top);
+            const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
+            int right = r.Right;
+            if (line.Omitted != null)
+            {
+                var box = RestoreBox(r);
+                g.FillRectangle(button, box);
+                g.DrawRectangle(edge, box);
+                TextRenderer.DrawText(g, line.Kind, contents.Font, box, ZipWhite, flags | TextFormatFlags.HorizontalCenter);
+                right = box.Left - Px(8);
+            }
+            else if (!heading)
+            {
+                TextRenderer.DrawText(g, line.Kind, small, r, ZipMuted, flags | TextFormatFlags.Right);
+                right -= TextRenderer.MeasureText(g, line.Kind, small).Width + Px(6);
+            }
+            int left = r.Left + Px(indent ? 22 : 2);
+            if (right > left)
+                TextRenderer.DrawText(g, line.Name, section || heading ? bold : contents.Font,
+                    Rectangle.FromLTRB(left, r.Top, right, r.Bottom),
+                    section ? ZipAccent : heading ? amber : indent || line.Omitted != null ? text : ZipWhite, flags);
+            e.DrawFocusRectangle();
+        };
+        contents.MouseMove += (_, e) =>
+        {
+            int i = contents.IndexFromPoint(e.Location);
+            var line = i < 0 ? null : (ZipLine)contents.Items[i];
+            string help = line?.Note ?? "";
+            if (tip.GetToolTip(contents) != help) tip.SetToolTip(contents, help);
+            contents.Cursor = line?.Omitted != null && RestoreBox(contents.GetItemRectangle(i)).Contains(e.Location)
+                ? Cursors.Hand : Cursors.Default;
+        };
+        void Restore(int index)
+        {
+            if (busy || index < 0 || index >= contents.Items.Count ||
+                contents.Items[index] is not ZipLine { Omitted: Resource row } || !excluded.Remove(row)) return;
+            RebuildSelection();
+            if (!selected.Contains(row)) Message("Exclusion removed. Select the file directly to include it on its own.");
+        }
+        contents.MouseUp += (_, e) =>
+        {
+            int i = contents.IndexFromPoint(e.Location);
+            if (e.Button == MouseButtons.Left && i >= 0 && RestoreBox(contents.GetItemRectangle(i)).Contains(e.Location))
+                Restore(i);
+        };
+        contents.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode is not (Keys.Enter or Keys.Space)) return;
+            e.SuppressKeyPress = true;
+            Restore(contents.SelectedIndex);
+        };
+    }
+
+    private void ShowPlan()
+    {
+        if (!contents.Visible) return;
+        contents.BeginUpdate();
+        try
+        {
+            contents.Items.Clear();
+            zipName.Text = Clean(DefaultZipName);
+            planned.Visible = plan != null && plan.Count > 0 && plan.Excluded.Length == 0;
+            planned.Invalidate();
+            string originals = plan?.Originals.Length == 1 ? "1 original" : $"{plan?.Originals.Length:N0} originals";
+            totals.Text = plan == null || plan.Count == 0 ? "No resources selected" :
+                $"{originals}    ·    {plan.Derived.Count:N0} derived    ·    " +
+                (plan.Guide == null ? "1 support file" : "2 support files");
+            if (plan == null) return;
+            void Add(string name, string kind, string note = null, Resource omitted = null) =>
+                contents.Items.Add(new ZipLine(name, kind, note, omitted));
+            if (plan.Count != 0)
+            {
+                Add("resources/", originals);
+                foreach (var row in plan.Originals)
+                {
+                    string path = plan.Paths[row];
+                    string kind = row.Type == 4 ? "Mesh" : row.Type == 2 ? "Material" : LabelOf(row);
+                    Add(System.IO.Path.GetFileName(path), kind, path + (plan.Manual.Contains(row) ? " · Selected" : " · Linked"));
+                }
+                if (plan.Derived.Count != 0)
+                    Add("derived/", plan.Derived.Count == 1 ? "1 file" : $"{plan.Derived.Count:N0} files");
+                foreach (var item in plan.Derived)
+                    Add(System.IO.Path.GetFileName(item.Name), item.Row.Type == 4 ? "OBJ" : "JSON",
+                        item.Name + " · Planned if supported");
+                Add(Package.ZipPlan.ManifestName, "Generated");
+                if (plan.Guide != null) Add(plan.Guide, "Generated");
+            }
+            if (plan.Excluded.Length != 0) Add("Excluded by you", null);
+            foreach (var row in plan.Excluded)
+                Add(Clean(package.DisplayName(row, file: true)) + (row.Kind == "DDS" ? ".dds" : ".bin"), "Restore",
+                    $"#{row.Index} · Remove exclusion. Include this file when a selected model or material needs it.", row);
+        }
+        finally { contents.EndUpdate(); }
     }
 
     private void Toggle(int i)
@@ -449,7 +780,7 @@ internal sealed class CiRPer : Form
         if (selected.Contains(item))
         {
             manual.Remove(item);
-            if (item.Layer == "file" && item.Kind == "DDS") excluded.Add(item);
+            if (item.Type == 2 || (item.Layer == "file" && item.Kind == "DDS")) excluded.Add(item);
         }
         else
         {
@@ -503,6 +834,7 @@ internal sealed class CiRPer : Form
             });
         }
         grid.RowCount = shown.Count;
+        FitColumns();
         if (shown.Count > 0)
         {
             grid.CurrentCell = grid[1, anchor == null ? 0 : Math.Max(0, shown.IndexOf(anchor))];
@@ -638,9 +970,9 @@ internal sealed class CiRPer : Form
         Put(displayType + (r.CanExport ? $"   ·   {r.Size:N0} B" : "") + "\n", Secondary);
         if (r.Type == 4)
         {
-            Section("Linked textures");
-            Put("Selecting a mesh includes all its uses, including DETAIL and LOD. Uncheck any DDS you want to leave out. " +
-                "In ZIP means selected for the next export.\n", Secondary);
+            Section("Linked resources");
+            Put("Selecting a mesh includes confirmed materials and DDS across all uses. " +
+                "Uncheck resources to exclude them from the ZIP.\n", Secondary);
             foreach (string link in package.LinkedTextures(r, selected, excluded)) Put(Clean(link) + "\n", Primary);
         }
         Section("Assessment");
@@ -717,7 +1049,7 @@ internal sealed class CiRPer : Form
         string output = package.ImageSuffix(r) is string suffix ? $"Original {suffix}" :
             "Original bytes (.bin)";
         if (r.Layer == "record" && r.Type is 2 or 4 && !r.NeedsReview)
-            output += r.Type == 4 ? " + optional OBJ if supported" : " + optional JSON if supported";
+            output += r.Type == 4 ? " + optional OBJ if supported" : " + optional material info (JSON) if supported";
         Line("ZIP output", r.CanExport ? output : "No valid byte range");
 
         var relationships = package.RelationshipDetails(r).ToArray();
@@ -842,13 +1174,28 @@ internal sealed class CiRPer : Form
         Message("Reading the index and data, checking hashes…");
         try
         {
-            var next = await Task.Run(() => Package.Open(path));
-            package = null;
+            Package next;
+            try { next = await Task.Run(() => Package.Open(path)); }
+            catch (Exception e) when (e is System.IO.IOException or System.IO.InvalidDataException or
+                UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidOperationException or
+                OverflowException or System.Security.SecurityException)
+            {
+                Message("Could not open CRP. " + e.Message, true);
+                return;
+            }
             grid.RowCount = 0;
+            package = null;
             matches.Clear();
             shown.Clear();
             expanded.Clear();
             ClearSelection();
+            plan = null;
+            contents.Items.Clear();
+            zipTab.Text = "ZIP Contents   (0)";
+            View(details);
+            start.Visible = false;
+            tools.Visible = true;
+            obj.Checked = json.Checked = false;
             search.Clear();
             filter.SelectedItem = "All";
             package = next;
@@ -904,28 +1251,27 @@ internal sealed class CiRPer : Form
             }
             else Message("ZIP includes hidden selections. Deselect All clears all selections.");
         }
-        catch (Exception e) { Message("Could not open CRP. " + e.Message, true); }
         finally { busy = false; UpdateCount(); }
     }
 
     private async Task SaveZip()
     {
-        using var dialog = new SaveFileDialog { DefaultExt = "zip",
-            Filter = "Original resources (*.zip)|*.zip|Originals plus OBJ and material JSON (*.zip)|*.zip",
-            FileName = "CRP-resources.zip", RestoreDirectory = true, OverwritePrompt = false, DereferenceLinks = false };
+        if (busy || plan == null || plan.Count == 0) return;
+        using var dialog = new SaveFileDialog { DefaultExt = "zip", Filter = "ZIP archive (*.zip)|*.zip",
+            FileName = DefaultZipName, RestoreDirectory = true, OverwritePrompt = false, DereferenceLinks = false };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         string path = dialog.FileName;
-        bool models = dialog.FilterIndex == 2;
-        var chosen = package.Rows.Where(selected.Contains).ToArray();
+        var snapshot = plan;
+        var source = package;
         busy = true;
         UpdateCount();
         Message("Checking the source and writing the ZIP archive…");
         try
         {
-            var result = await Task.Run(() => package.Export(path, chosen, models));
-            string extra = models ? $" Generated {result.Generated} files. Skipped {result.Skipped} conversions." : "";
-            string guide = chosen.Any(r => r.Type == 4) ? " and README.txt" : "";
-            Message($"Exported {chosen.Length} resources, manifest.json{guide}.{extra}  {path}", result.Skipped > 0);
+            var result = await Task.Run(() => source.Export(path, snapshot));
+            int written = snapshot.Count - result.Skipped;
+            Message($"ZIP written: {written} of {snapshot.Count} entries. Generated: {result.Generated}. " +
+                $"Skipped conversions: {result.Skipped}.  {path}", result.Skipped > 0);
         }
         catch (Exception e)
         {
