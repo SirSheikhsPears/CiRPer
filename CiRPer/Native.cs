@@ -27,7 +27,13 @@ internal static class Native
         "BuildingInfo+ZoningMode", "PropInfo+DoorType", "LightEffect+BlinkType", "UnlockManager+Milestone",
         "VehicleParked+Flags", "VehicleInfo+VehicleCategoryPart1", "VehicleInfo+VehicleCategoryPart2",
         "NetNode+Flags", "NetNode+Flags2", "Building+Flags", "Building+Flags2", "UnityEngine.Color32",
-        "UnlockManager+Feature", "EventManager+EventType"
+        "UnlockManager+Feature", "EventManager+EventType", "EventManager+EventGroup", "MonumentAI+AdditionalEffect",
+        "CampusBuildingAI+BonusEffects", "Citizen+AgePhase", "Citizen+Gender", "Citizen+SubCulture",
+        "DistrictPark+DeliveryCategories", "DistrictPark+SportIndex", "DistrictPark+Sports", "EventRouteData+Flags",
+        "FishingBoatAI+FishType", "HotelAI+HotelStars", "IndustrySectorAI+Type", "InfoManager+InfoMode",
+        "InfoManager+SubInfoMode", "InvestmentAI+Unit", "ItemClass+Layer", "NetLane+Flags", "NetSegment+Flags2",
+        "RaceEventAI+RaceTier", "RadioContentInfo+ContentType", "StockExchangeAI+Level",
+        "TransferManager+TransferReason", "TransportInfo+TransportType", "UniqueFacultyAI+FacultyBonus"
     };
 
     private static readonly string[] AssetTypes =
@@ -36,6 +42,9 @@ internal static class Native
         "Citizen", "Road", "RoadElevation", "Pillar", "Sponsor", "RaceTeam", "ParadeGroup", "RaceEvent"
     };
 
+    private const string AnimatorSet = "System.Collections.Generic.HashSet`1[[System.Int32, mscorlib, " +
+        "Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]], System.Core, " +
+        "Version=3.5.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089";
     private static string Header(Reader r, out bool canonical)
     {
         canonical = false;
@@ -49,6 +58,8 @@ internal static class Native
                 core + @"\],\[System\.Byte\[\], " + core + @"\]\], " + core + @"\z");
             return "Dictionary<string,byte[]>";
         }
+        if (aqn.StartsWith("System.Collections.Generic.HashSet`1[", StringComparison.Ordinal))
+            return aqn == AnimatorSet ? aqn : throw new InvalidDataException("Unknown type " + Reader.Clip(aqn, 150));
         string[] names = aqn.Split(new[] { ", " }, 3, StringSplitOptions.None);
         string type = names[0];
         string assembly = type.StartsWith("System.", StringComparison.Ordinal) ? "mscorlib" :
@@ -66,6 +77,8 @@ internal static class Native
     {
         var info = new Props();
         int offset = 0, blobs = 0;
+        int fieldStart = -1, valueStart = -1;
+        string key = null;
         string context = "UNKNOWN";
         int referenceBudget = 65536;
 
@@ -111,6 +124,11 @@ internal static class Native
             Capture(summary, "model", $"{kind}[{index}]", r.Str(4096), r.Str(4096), r.Str(4096), r.Str(4096));
         }
 
+        InvalidDataException Unsupported(string type)
+        {
+            info["unsupportedField"] = key;
+            return new InvalidDataException($"Unsupported field {context}.{key} ({type})");
+        }
         // PackageHelper.CustomDeserialize. Nested parade arrays have fixed element types.
         int Elements(string type, Props models = null)
         {
@@ -158,7 +176,7 @@ internal static class Native
                             r.Skip(8); ReadStrings(r.Count()); ReadStrings(r.Count()); r.Skip(5);
                         }
                         break;
-                    default: throw new InvalidDataException("Unknown layout " + type);
+                    default: throw Unsupported(type);
                 }
             }
             return count;
@@ -183,9 +201,12 @@ internal static class Native
             var modelFields = owner == "NetInfo" ? new HashSet<string>(StringComparer.Ordinal) : null;
             for (int i = 0; i < count; i++)
             {
+                fieldStart = r.Position;
+                valueStart = -1;
                 string type = Header(r, out bool canonical);
                 if (type == null) continue;
-                string key = r.Str(512);
+                key = r.Str(512);
+                valueStart = r.Position;
                 if (owner == "NetInfo" && (key is "m_segments" or "m_nodes") &&
                     (!modelFields.Add(key) || type != (key == "m_segments" ? "NetInfo+Segment[]" : "NetInfo+Node[]")))
                     summary["resourceReferencesPartial"] = true;
@@ -226,6 +247,8 @@ internal static class Native
                 }
                 else switch (type)
                 {
+                    case AnimatorSet when owner == "AnimatorInfo" && key is "m_parameterSet" or "m_stateSet":
+                        throw Unsupported("recognized System.Core HashSet<Int32>, value unavailable");
                     case "Dictionary<string,byte[]>":
                         int keys = r.Count(5, 4096);
                         summary["keys"] = keys;
@@ -245,7 +268,7 @@ internal static class Native
                     case "ColossalFramework.UI.UITextureAtlas": Atlas(r.Str(1024), owner + "." + key); break;
                     case "MessageInfo": ReadStrings(4); break;
                     case "System.Boolean": r.Bool(); break;
-                    case "System.Byte" or "System.SByte": r.Skip(1); break;
+                    case "System.Byte" or "System.SByte" or "DistrictPark+ParkType": r.Skip(1); break;
                     case "System.Int16" or "System.UInt16": r.Skip(2); break;
                     case "System.Int64" or "System.UInt64" or "UnityEngine.Vector2": r.Skip(8); break;
                     case "UnityEngine.Vector3": r.Skip(12); break;
@@ -253,7 +276,8 @@ internal static class Native
                     case "UnityEngine.Matrix4x4": r.Skip(64); break;
                     case "System.String[]": ReadStrings(r.Count()); break;
                     case "System.Boolean[]": ArrayOf(1); break;
-                    case "System.Int32[]" or "System.Single[]" or "TerrainModify+Surface[]": ArrayOf(4); break;
+                    case "System.Int32[]" or "System.Single[]" or "TerrainModify+Surface[]" or "DistrictPolicies+Policies[]":
+                        ArrayOf(4); break;
                     case "UnityEngine.Vector2[]" or "RaceEventAI+TierInfo[]": ArrayOf(8); break;
                     case "UnityEngine.Vector3[]": ArrayOf(12); break;
                     case "UnityEngine.Vector4[]" or "UnityEngine.Color[]" or "UnityEngine.Quaternion[]" or "VehicleInfo+VehicleDoor[]":
@@ -265,7 +289,7 @@ internal static class Native
                     case "UnityEngine.Matrix4x4[]": ArrayOf(64); break;
                     default:
                         if (!type.EndsWith("[]", StringComparison.Ordinal))
-                            throw new InvalidDataException($"Unknown field {key} ({type})");
+                            throw Unsupported(type);
                         bool model = owner == "NetInfo" &&
                             ((key == "m_segments" && type == "NetInfo+Segment[]") ||
                              (key == "m_nodes" && type == "NetInfo+Node[]"));
@@ -274,6 +298,7 @@ internal static class Native
                         break;
                 }
             }
+            fieldStart = -1;
         }
 
         void GameObject()
@@ -373,6 +398,11 @@ internal static class Native
         catch (InvalidDataException error)
         {
             description = false;
+            if (fieldStart >= 0)
+            {
+                info["fieldStart"] = fieldStart;
+                if (valueStart >= 0) info["valueStart"] = valueStart;
+            }
             info["warning"] = $"{error.Message} (+{r.Position})";
             if (offset < r.Length)
                 emit(offset, r.Length - offset, "UNRESOLVED", context, new Props { ["warning"] = info["warning"] });

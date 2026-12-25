@@ -394,6 +394,7 @@ internal sealed class CiRPer : Form
 
     private string TableType(Resource r) => r.Layer switch
     {
+        "record" when r.Value("partialObject") is string identity => identity,
         "record" when r.Kind == "ColossalFramework.Importers.Image" => "Image (serialized)",
         "record" when r.Kind is "Mesh" or "Material" or "Texture2D" => LabelOf(r) + " (serialized)",
         "file" when r.Kind is "DDS" or "PNG" or "JPEG" or "GIF" or "BMP" or "WEBP" =>
@@ -526,11 +527,13 @@ internal sealed class CiRPer : Form
     private bool HasRedIssue(Resource r)
     {
         var record = RecordOf(r);
-        return r.Error != null || r.Warning != null || r.Info.ContainsKey("warning") ||
+        bool inherited = r != record && record?.Info.ContainsKey("partialObject") == true;
+        return r.Error != null || r.Warning != null ||
+            (r.Info.ContainsKey("warning") && !(inherited && r.Layer == "object" && r.Kind == "UNRESOLVED")) ||
             r.AssetIssue != null || r.Entry?.Warning != null || r.PE?.Code is { Calls: > 0 } ||
             r.Info.ContainsKey("linkIssue") || r.Info.ContainsKey("partialPE") ||
             r.Value("classification") is "Unexpected executable content" or "Invalid structure" ||
-            r.Kind == "PE_CLI" || record?.Error != null || record?.Warning != null ||
+            r.Kind == "PE_CLI" || record?.Error != null || (!inherited && record?.Warning != null) ||
             record?.Info.ContainsKey("linkIssue") == true;
     }
 
@@ -544,12 +547,15 @@ internal sealed class CiRPer : Form
         if (package == null || i < 0 || i >= shown.Count) { details.Text = "No resource selected."; return; }
         var r = shown[i];
         var record = RecordOf(r);
+        string partial = record?.Value("partialObject");
+        bool description = r.Type == 103 && r.IsDescription && r.Error == null;
         var pe = r.PE;
         string category = r.Value("classification"), structure = r.Value("structure");
         bool metadata = ConfirmedMetadata(structure);
         string fileType = pe == null ? null : pe.Dll ? "DLL" : "EXE";
         string context = structure switch
         {
+            "Unresolved context" when partial != null && pe == null => "Partial GameObject",
             "Unresolved context" => "Unresolved",
             _ when r.Info.ContainsKey("linkIssue") => "Unresolved",
             _ when r.Info.ContainsKey("linkedBy") => "Linked user data record",
@@ -569,6 +575,9 @@ internal sealed class CiRPer : Form
             "Unexpected executable content" => "Unidentified executable file",
             "Standalone assembly" => "Separate .NET assembly",
             "Invalid structure" => "Invalid resource structure",
+            null or "Unresolved content" when description => "CS1 asset description",
+            "Unresolved content" when partial != null => r == record ? "Partial GameObject" :
+                r.Kind == "COMPONENT" ? "Component read" : r.Layer == "file" ? "Embedded file signature" : "Unresolved data",
             "Unresolved content" => "Unidentified content",
             "Uninspected content" => "Contents not fully inspected",
             "Contains PE" => "Contains executable code",
@@ -582,6 +591,10 @@ internal sealed class CiRPer : Form
             "Unexpected executable content" => "An executable file was found inside this CRP, but CiRPer could not establish its relationship to the asset or its metadata.",
             "Standalone assembly" => "A .NET assembly occupies the entire assembly record.",
             "Invalid structure" => "The record failed a range or integrity check. See the error below.",
+            null or "Unresolved content" when description => "CustomAssetMetaData recognized. Asset and user data links are checked separately.",
+            "Unresolved content" when partial != null => r == record ? $"Reading stopped in record #{r.Index}." :
+                r.Kind == "UNRESOLVED" ? $"This range includes the interrupted component. See record #{record.Index}." :
+                $"The parent record #{record.Index} was read only in part.",
             "Unresolved content" => "The content or its context could not be fully resolved. Check the details below.",
             "Uninspected content" => "Inspection was incomplete. Some content may remain unidentified.",
             "Contains PE" => "This resource contains executable data. Use PE / .NET to inspect each file.",
@@ -662,9 +675,18 @@ internal sealed class CiRPer : Form
             Put(Clean(inspection.Summary) + "\n", inspection.Calls > 0 ? Warning : inspection.Incomplete ? Attention : Primary, bold);
         Put("\n", Primary, gap);
         text.Append(Clean(explanation)).Append('\n');
-        string reason = r.Error ?? record?.Error ?? r.Warning ?? r.Value("warning") ?? record?.Warning ??
-            r.Value("linkIssue") ?? record?.Value("linkIssue") ?? r.Value("scan") ?? r.Value("review");
-        if (reason != null) Put(Clean(reason) + "\n", AssessmentColor(r));
+        Line("Error", r.Error, true);
+        Line("Warning", r.Warning ?? (partial != null && r != record && r.Layer == "object" && r.Kind == "UNRESOLVED"
+            ? null : r.Value("warning")), true);
+        if (record != null && record != r)
+        {
+            Line("Record error", record.Error, true);
+            if (partial == null) Line("Record warning", record.Warning, true);
+            Line("Record link", record.Value("linkIssue"), true);
+        }
+        Line("Link issue", r.Value("linkIssue"), true);
+        Line("Scan", r.Value("scan"), true);
+        Line("Review", r.Value("review"), true);
 
         if (pe != null)
         {
@@ -711,10 +733,12 @@ internal sealed class CiRPer : Form
         if (api != null)
             foreach (var link in api)
                 Line(link.Interface ? "Interface link" : "Base class link", $"{link.Source} → {link.Target}");
-        if (r.Type == 103 && r.IsDescription && r.Error == null &&
-            !r.Info.ContainsKey("linkIssue") && !r.Info.ContainsKey("userDataRef"))
-            Line("User data", "No userDataRef");
-        Line("Asset link", r.AssetIssue, true);
+        if (description)
+        {
+            if (r.Prefab == null) Line("Asset link", r.AssetIssue ?? r.Value("assetAddress") ?? "No named assetRef", r.AssetIssue != null);
+            if (!r.Info.ContainsKey("linkIssue")) Line("User data", r.Value("target") ?? "No named userDataRef");
+        }
+        if (r.Value("dictionary") != null) Line("Dictionary entries", r.Value("keys"));
         if (record?.SourceCount > 1) Line("Metadata sources", record.SourceCount);
         else if (record?.Prefab is Resource prefab)
             Line("Prefab", $"#{prefab.Index} · {prefab.Value("name")}");
@@ -749,18 +773,7 @@ internal sealed class CiRPer : Form
         Line("Format", pe == null ? r.Kind : $"{pe.Format} · 0x{pe.Machine:X4} · {fileType}");
         Line("Size", r.CanExport ? $"{r.Size:N0} B" : "Unavailable");
         Line("Byte range", r.CanExport ? $"[{r.Offset}, {r.End})" : "Unavailable");
-        Line("Error", r.Error, true);
-        Line("Warning", r.Warning ?? r.Value("warning"), true);
-        if (record != null && record != r)
-        {
-            Line("Record error", record.Error, true);
-            Line("Record warning", record.Warning, true);
-            Line("Record link", record.Value("linkIssue"), true);
-        }
         Line("Review", pe?.Code?.ApiIssue, true);
-        Line("Review", r.Value("review"), true);
-        Line("Link issue", r.Value("linkIssue"), true);
-        Line("Scan", r.Value("scan"), true);
         Line("PE candidate at", r.Value("partialPE"), true);
 
         Section("Identification");
@@ -789,8 +802,10 @@ internal sealed class CiRPer : Form
             {
                 foreach (var reference in references) Line("Reference", string.Join(" · ", reference));
             }
-            else if (pair.Key != "assessment")
-                Line(pair.Key, pair.Value ?? "—", pair.Key is "warning" or "review" or "linkIssue" or "scan" or "partialPE");
+            else if (pair.Key is not ("assessment" or "warning" or "review" or "linkIssue" or "scan" or "partialPE" or
+                "partialObject" or "unsupportedField" or "assetAddress") && !(description && pair.Key == "target") &&
+                !(pair.Key == "keys" && r.Value("dictionary") != null))
+                Line(pair.Key, pair.Value ?? "—");
 
         // Insert plain text once. Only the application supplies the formatting.
         details.Text = text.ToString();

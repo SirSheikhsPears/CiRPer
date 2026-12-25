@@ -38,7 +38,7 @@ internal sealed partial class Package
     private void Classify(Action<Resource, string, string> note)
     {
         // Resolve only within this CRP, after both endpoints have been checked.
-        var sums = Records.ToLookup(r => r.Value("stored"), StringComparer.Ordinal);
+        var sums = Records.ToLookup(r => r.Value("stored"), StringComparer.OrdinalIgnoreCase);
         var names = Records.ToLookup(r => r.Name, StringComparer.Ordinal);
         bool Unique(Resource r) => !names[r.Name].Skip(1).Any() && !sums[r.Value("stored")].Skip(1).Any();
         bool Complete(Resource r) => r.Error == null && r.Warning == null && !r.Info.ContainsKey("linkIssue");
@@ -54,7 +54,11 @@ internal sealed partial class Package
                     if (Version < 3) source.AssetIssue = "Legacy assetRef unresolved.";
                     else if (prefab == null) source.AssetIssue = "No local assetRef target.";
                     else if (!Unique(source) || !Unique(prefab)) source.AssetIssue = "Ambiguous asset reference.";
-                    else if (!Valid(prefab, 1) || !Complete(prefab)) source.AssetIssue = "Incomplete or incompatible GameObject.";
+                    else if (prefab.Value("stored") != asset) source.AssetIssue = "Inexact assetRef checksum.";
+                    else if (prefab.Info.ContainsKey("partialObject") && !prefab.Info.ContainsKey("linkIssue"))
+                        note(source, "assetAddress", $"#{prefab.Index} · partial GameObject, prefab not confirmed");
+                    else if (!Valid(prefab, 1) || !Complete(prefab))
+                        source.AssetIssue = $"Incomplete or incompatible GameObject at #{prefab.Index}.";
                     else source.Prefab = prefab;
                 }
             }
@@ -71,8 +75,9 @@ internal sealed partial class Package
             string issue = Version < 3 ? "Legacy reference resolution not confirmed" :
                 target == null ? "No local userDataRef target" :
                 !Unique(source) || !Unique(target) ? "Ambiguous record name or checksum" :
+                target.Value("stored") != key ? "Inexact userDataRef checksum" :
                 target.Type != 1 || !Complete(target) || !target.Info.ContainsKey("dictionary") ?
-                    "Incomplete or incompatible user data record" : null;
+                    $"Incomplete or incompatible user data record at #{target.Index}" : null;
             if (issue != null)
             {
                 note(source, "linkIssue", issue);
@@ -102,7 +107,8 @@ internal sealed partial class Package
             string scan = owner.Value("scan");
             if (scan != null && row != owner) note(row, "scan", scan);
             if (image) note(row, "assessment", "Code safety: Not verified");
-            note(row, "structure", metadata ? "Confirmed asset metadata / " + link + " / m_AssetData" :
+            note(row, "structure", metadata ? "Confirmed asset metadata / " +
+                (owner.SourceCount > 1 ? "Multiple sources via userDataRef" : link) + " / m_AssetData" :
                 unresolved ? "Unresolved context" : full ? "Package record" : "Outside confirmed metadata values");
 
             string review = opaque ? "Container interior not inspected" :
@@ -161,6 +167,12 @@ internal sealed partial class Package
             var info = Native.Inspect(new Reader(data, owner.Offset, owner.Size), Version, Emit, out owner.IsDescription);
             foreach (var pair in info) owner.Info[pair.Key] = pair.Value;
             owner.Warning = owner.Value("warning");
+            if (info.ContainsKey("unsupportedField") && Valid(owner, 1))
+            {
+                var component = parts.FirstOrDefault(x => x.Kind == "COMPONENT" &&
+                    x.Name is "BuildingInfo" or "PropInfo" or "TreeInfo" or "VehicleInfo" or "CitizenInfo" or "NetInfo" or "TransportInfo");
+                owner.Info["partialObject"] = (component == null ? "GameObject" : "GameObject with " + component.Name) + " · partial";
+            }
             string root = owner.Value("root");
             if (root != null && owner.Warning == null)
             {
