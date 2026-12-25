@@ -12,6 +12,9 @@ internal static class Nrbf
         public int Offset, Size, Id;
         public string Path = "";
         public bool Scripted;
+        public string Owner, Field, Library;
+        public bool Ambiguous;
+        public bool Vector, Reachable;
     }
 
     private const string Asset = "AdaptiveRoads.Manager.AssetData", Metadata = Asset + "+NetInfoMetaData";
@@ -32,6 +35,7 @@ internal static class Nrbf
     private sealed class Node
     {
         public int Id;
+        public bool Seen;
         public int TrackLibrary, TrackLength;
         public bool[] Nulls;
         public string Text;
@@ -49,11 +53,11 @@ internal static class Nrbf
     }
 
     public static List<Block> Inspect(Reader r, out string summary, out string warning,
-        Func<string, int, string, string, string, string, bool> track, out bool tracksComplete)
+        Func<string, int, string, string, string, string, bool> track, out bool tracksComplete, out string rootLibrary)
     {
         var nodes = new Dictionary<int, Node>();
         var schemas = new Dictionary<int, Schema>();
-        var libraries = new HashSet<int>();
+        var libraries = new Dictionary<int, string>();
         var used = new HashSet<int>();
         var references = new HashSet<int>();
         var blocks = new List<Block>();
@@ -151,7 +155,7 @@ internal static class Nrbf
             if (type == 0 && arg == 2)
             {
                 Check(blocks.Count < 4096, "Byte array limit exceeded");
-                node.Block = new Block { Offset = r.Skip(count), Size = count, Id = node.Id };
+                node.Block = new Block { Offset = r.Skip(count), Size = count, Id = node.Id, Vector = vector || tag == 15 };
                 blocks.Add(node.Block);
             }
             else if (type == 0) Primitive(arg, count);
@@ -169,8 +173,10 @@ internal static class Nrbf
                 if (tag == 12)
                 {
                     int library = r.I32();
-                    Check(libraries.Add(library), "Duplicate library");
-                    if (Text() == "AdaptiveRoads") adaptive = adaptive == 0 ? library : -1;
+                    Check(!libraries.ContainsKey(library), "Duplicate library");
+                    string name = Text();
+                    libraries.Add(library, name);
+                    if (name == "AdaptiveRoads") adaptive = adaptive == 0 ? library : -1;
                 }
             } while (tag == 12);
             if (tag == 10)
@@ -302,16 +308,50 @@ internal static class Nrbf
             }
         }
 
-        void LabelOtherArrays()
+        void LabelOtherArrays(Node root)
         {
+            var pending = new Stack<Node>();
+            root.Seen = true;
+            pending.Push(root);
+            while (pending.Count != 0)
+            {
+                var parent = pending.Pop();
+                if (parent.Links == null) continue;
+                foreach (var edge in parent.Links)
+                {
+                    var child = nodes[edge.Value];
+                    if (parent.Schema?.Types[edge.Key] == 7)
+                    {
+                        if (parent.Schema.Args[edge.Key] == 2 && child.Block?.Vector == true)
+                            child.Block.Reachable = true;
+                        continue;
+                    }
+                    if (parent.Schema?.Types[edge.Key] is 1 or 6) continue;
+                    if (child.Seen || child.Links == null) continue;
+                    child.Seen = true;
+                    pending.Push(child);
+                }
+            }
             foreach (var owner in nodes.Values)
             {
                 if (owner.Links == null) continue;
                 foreach (var link in owner.Links)
                 {
                     var block = nodes[link.Value].Block;
-                    if (block == null || block.Path.Length != 0) continue;
+                    if (block == null) continue;
                     var def = owner.Schema;
+                    if (def != null && (!block.Reachable || owner.Seen &&
+                        def.Types[link.Key] == 7 && def.Args[link.Key] == 2))
+                    {
+                        string library = def.Library > 0 ? libraries[def.Library] : null;
+                        string field = def.Names[link.Key];
+                        if (block.Owner != null && (block.Owner != def.Type || block.Field != field || block.Library != library))
+                            block.Ambiguous = true;
+                        block.Owner = def.Type;
+                        block.Field = field;
+                        block.Library = library;
+                    }
+                    if (block.Path.Length != 0) continue;
                     string member = def == null ? $"[{link.Key}]" : "." + Reader.Clip(def.Names[link.Key]);
                     string type = string.IsNullOrEmpty(def?.Type) ? "Array" : Reader.Clip(def.Type);
                     block.Path = $"#{owner.Id} {type}{member} → NRBF Byte[] #{block.Id}";
@@ -322,6 +362,7 @@ internal static class Nrbf
         tracksComplete = false;
         summary = "NRBF · UNRESOLVED";
         warning = null;
+        rootLibrary = null;
         try
         {
             Check(r.U8() == 0);
@@ -335,9 +376,10 @@ internal static class Nrbf
             // The stream is fully framed. Preserve independent paths if another ID is unresolved.
             if (track != null) tracksComplete = Tracks(root);
             foreach (int id in references) Check(nodes.ContainsKey(id), "Missing object");
-            Check(used.IsSubsetOf(libraries), "Missing library");
+            Check(used.IsSubsetOf(libraries.Keys), "Missing library");
+            if (root.Schema?.Library > 0) rootLibrary = libraries[root.Schema.Library];
             Scripts(root);
-            if (blocks.Exists(b => !b.Scripted)) LabelOtherArrays();
+            if (blocks.Count != 0) LabelOtherArrays(root);
             string label = string.IsNullOrEmpty(root.Schema?.Type) ? "#" + rootId : Reader.Clip(root.Schema.Type, 200);
             summary = $"NRBF 1.0 · {label} · objects: {nodes.Count}";
         }

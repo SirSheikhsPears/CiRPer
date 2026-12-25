@@ -318,8 +318,7 @@ internal sealed class CiRPer : Form
             {
                 0 => selected.Contains(row),
                 1 => Prefix(row) + Clean(package.DisplayName(row)),
-                2 => (HasIssue(row) || row.PE?.Code is { Calls: > 0 } or { Incomplete: true }
-                    ? "! " : "") + TableType(row),
+                2 => (HasIssue(row) ? "! " : "") + TableType(row),
                 3 => Clean(package.UsedBy(row)),
                 4 => row.CanExport ? row.Size.ToString("N0") : "—",
                 _ => null
@@ -466,7 +465,7 @@ internal sealed class CiRPer : Form
         bool Match(string s) => s?.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
         bool Include(Resource r) => filter.SelectedItem switch
         {
-            "Needs review" => r.NeedsReview,
+            "Needs review" => HasIssue(r),
             "Meshes" => r.Layer == "record" && r.Type == 4,
             "Materials" => r.Layer == "record" && r.Type == 2,
             "Textures" => (r.Layer == "record" && r.Type == 3) ||
@@ -514,23 +513,30 @@ internal sealed class CiRPer : Form
 
     private Resource RecordOf(Resource r) => r.Index.HasValue ? package?.Records[r.Index.Value] : null;
 
-    // Preserve the existing issue counter and warning marker.
-    private bool HasIssue(Resource r) => HasRedIssue(r) || r.Info.ContainsKey("scan") ||
-        r.Value("classification") == "Unresolved content" || r.Kind == "UNRESOLVED";
+    private static bool ConfirmedMetadata(string structure) =>
+        structure?.StartsWith("Confirmed asset metadata / ", StringComparison.Ordinal) == true;
+
+    private static bool NeedsAttention(Resource r) => r.Info.ContainsKey("review") || r.Info.ContainsKey("scan") ||
+        r.Info.ContainsKey("resourceReferencesPartial") || r.Layer == "gap" ||
+        r.PE?.Code?.ApiIssue != null ||
+        r.PE is { Kind: "DOTNET", Code: null } || r.PE?.Code?.Incomplete == true;
+
+    private bool HasIssue(Resource r) => HasRedIssue(r) || NeedsAttention(r);
 
     private bool HasRedIssue(Resource r)
     {
         var record = RecordOf(r);
         return r.Error != null || r.Warning != null || r.Info.ContainsKey("warning") ||
+            r.AssetIssue != null || r.Entry?.Warning != null || r.PE?.Code is { Calls: > 0 } ||
             r.Info.ContainsKey("linkIssue") || r.Info.ContainsKey("partialPE") ||
             r.Value("classification") is "Unexpected executable content" or "Invalid structure" ||
             r.Kind == "PE_CLI" || record?.Error != null || record?.Warning != null ||
             record?.Info.ContainsKey("linkIssue") == true;
     }
 
-    private Color AssessmentColor(Resource r) => HasRedIssue(r) || r.PE?.Code is { Calls: > 0 } ? Warning :
-        (r.PE != null || r.Value("classification") is "Standalone assembly" or "Contains PE" or "Uninspected content" or "Unresolved content" ||
-            r.Kind == "UNRESOLVED" || r.Value("content") != null || r.Info.ContainsKey("scan")) ? Attention : Normal;
+    private Color AssessmentColor(Resource r) => HasRedIssue(r) ? Warning : NeedsAttention(r) ? Attention :
+        r.Info.ContainsKey("assessment") || r.Value("classification") == "Unresolved content" ||
+        r.Info.ContainsKey("content") ? Primary : Normal;
 
     private void Describe()
     {
@@ -540,6 +546,7 @@ internal sealed class CiRPer : Form
         var record = RecordOf(r);
         var pe = r.PE;
         string category = r.Value("classification"), structure = r.Value("structure");
+        bool metadata = ConfirmedMetadata(structure);
         string fileType = pe == null ? null : pe.Dll ? "DLL" : "EXE";
         string context = structure switch
         {
@@ -547,7 +554,7 @@ internal sealed class CiRPer : Form
             _ when r.Info.ContainsKey("linkIssue") => "Unresolved",
             _ when r.Info.ContainsKey("linkedBy") => "Linked user data record",
             _ when r.Info.ContainsKey("target") => "Linked metadata source",
-            _ when structure?.StartsWith("Confirmed asset metadata / ", StringComparison.Ordinal) == true => "Confirmed",
+            _ when metadata => "Confirmed",
             _ => "Not confirmed"
         };
         string type = pe != null ? (pe.Kind == "DOTNET" ? ".NET assembly" : "PE executable") + "   ·   " + fileType :
@@ -573,7 +580,7 @@ internal sealed class CiRPer : Form
         {
             "Executable metadata" => "Executable data was found inside a confirmed asset metadata value. This identifies its location only.",
             "Unexpected executable content" => "An executable file was found inside this CRP, but CiRPer could not establish its relationship to the asset or its metadata.",
-            "Standalone assembly" => "A .NET assembly occupies the entire assembly record. Its location does not establish safety.",
+            "Standalone assembly" => "A .NET assembly occupies the entire assembly record.",
             "Invalid structure" => "The record failed a range or integrity check. See the error below.",
             "Unresolved content" => "The content or its context could not be fully resolved. Check the details below.",
             "Uninspected content" => "Inspection was incomplete. Some content may remain unidentified.",
@@ -624,21 +631,40 @@ internal sealed class CiRPer : Form
             foreach (string link in package.LinkedTextures(r, selected, excluded)) Put(Clean(link) + "\n", Primary);
         }
         Section("Assessment");
-        Put(heading + "\n", AssessmentColor(r), bold);
+        var entry = r.Entry ?? r;
+        var bytes = r.Bytes;
+        if (pe == null) Put(heading + "\n", AssessmentColor(r), bold);
+        else if (metadata || category == "Standalone assembly") Line("Context", heading);
+        var api = metadata ? pe?.Code?.Api : null;
+        if (api != null && pe.Code.ApiCount > api.Count)
+            Line("API relationships", $"Showing first {api.Count} of {(pe.Code.ApiIssue == null ? "" : "at least ")}{pe.Code.ApiCount}");
+        if (api != null)
+            foreach (var link in api)
+            {
+                string basis = link.Interface ? "Interface reference · " + link.Target : "Base class reference";
+                Line("API relationship", $"{bytes.Library} · {basis}");
+                if (!link.Interface) Line("Base class", link.Target);
+            }
+        void Declarations(string label)
+        {
+            if (bytes is { Ambiguous: false, Owner: { Length: > 0 } owner, Field: { Length: > 0 } })
+                Line(label, (bytes.Reachable ? "Field · " : "Declared field · ") +
+                    owner.Substring(owner.LastIndexOf('.') + 1) + "." + bytes.Field);
+            if (bytes?.Ambiguous == true) Line(label, "Multiple field declarations");
+            string library = bytes == null ? entry.Library : bytes.Ambiguous ? null : bytes.Library;
+            if (!string.IsNullOrEmpty(library)) Line(label, "Library · " + library);
+        }
+        if (metadata) Declarations("Metadata");
+        if (pe?.Name != null) Line("Assembly", $"{pe.Name} · {r.Size:N0} B");
+        if (category == "Unexpected executable content")
+            Line("Review", "Image location unresolved · No confirmed metadata link", true);
         if (pe?.Code is CodeInspection inspection)
             Put(Clean(inspection.Summary) + "\n", inspection.Calls > 0 ? Warning : inspection.Incomplete ? Attention : Primary, bold);
         Put("\n", Primary, gap);
         text.Append(Clean(explanation)).Append('\n');
-        if (category == "Unexpected executable content")
-            text.Append("Further inspection recommended.\nThis does not necessarily mean that the file is malicious.\n");
         string reason = r.Error ?? record?.Error ?? r.Warning ?? r.Value("warning") ?? record?.Warning ??
             r.Value("linkIssue") ?? record?.Value("linkIssue") ?? r.Value("scan") ?? r.Value("review");
         if (reason != null) Put(Clean(reason) + "\n", AssessmentColor(r));
-        if (r.Value("assessment") is string safety)
-        {
-            Put("\n", Primary, gap);
-            Put(Clean(safety) + "\n", Warning, bold);
-        }
 
         if (pe != null)
         {
@@ -681,6 +707,33 @@ internal sealed class CiRPer : Form
         Section("Technical information");
         Line("Content type", pe == null ? type : (pe.Kind == "DOTNET" ? ".NET " : "PE ") + fileType);
         Line("Metadata context", context, context == "Unresolved");
+        if (!metadata) Declarations("NRBF");
+        if (api != null)
+            foreach (var link in api)
+                Line(link.Interface ? "Interface link" : "Base class link", $"{link.Source} → {link.Target}");
+        if (r.Type == 103 && r.IsDescription && r.Error == null &&
+            !r.Info.ContainsKey("linkIssue") && !r.Info.ContainsKey("userDataRef"))
+            Line("User data", "No userDataRef");
+        Line("Asset link", r.AssetIssue, true);
+        if (record?.SourceCount > 1) Line("Metadata sources", record.SourceCount);
+        else if (record?.Prefab is Resource prefab)
+            Line("Prefab", $"#{prefab.Index} · {prefab.Value("name")}");
+        if (r.Info.ContainsKey("valueRange"))
+        {
+            Line("Key", entry.Value("sourceBlock") ?? entry.Name);
+            string extent = pe == null ? "" :
+                r.Offset == entry.Offset && r.End == entry.End ? " · Full value" : " · Part of value";
+            Line("Value", $"{r.Value("valueRange")} · {entry.Size:N0} B" + extent);
+        }
+        if (bytes != null)
+        {
+            int start = entry.Offset + bytes.Offset;
+            Line("Byte array", $"#{bytes.Id} · [{start}, {start + bytes.Size}) · {bytes.Size:N0} B");
+        }
+        Line("Source block warning", r.Entry?.Warning, true);
+        if (r.Layer == "gap") Line("Review", "Range outside the index", true);
+        if (r.Info.ContainsKey("resourceReferencesPartial"))
+            Line("Review", "Resource references incomplete", true);
         Line("PE / CLI structure", pe?.Kind switch
         {
             "DOTNET" => "PE and CLI recognized", "PE_CLI" => "PE recognized, CLI unresolved",
@@ -704,13 +757,13 @@ internal sealed class CiRPer : Form
             Line("Record warning", record.Warning, true);
             Line("Record link", record.Value("linkIssue"), true);
         }
+        Line("Review", pe?.Code?.ApiIssue, true);
         Line("Review", r.Value("review"), true);
         Line("Link issue", r.Value("linkIssue"), true);
         Line("Scan", r.Value("scan"), true);
         Line("PE candidate at", r.Value("partialPE"), true);
 
         Section("Identification");
-        Line("Assembly name", pe?.Name);
         Line("Module", pe?.ModuleName);
         Line("Version", pe?.Version);
         Line("SHA-256", r.Sha256, face: small);
@@ -730,13 +783,14 @@ internal sealed class CiRPer : Form
         Line("Original object name", record?.Value("name"));
         Line("Kind / layer", r.Kind + " · " + r.Layer);
         if (pe != null && r.Value("scripted") == "True")
-            Line("AN Scripted Flags", r.Value("roadBuilderNames") == "True" ? "Road Builder name set" : "ExpressionWrapper");
+            Line("Path label", r.Value("roadBuilderNames") == "True" ? "Road Builder name set" : "ExpressionWrapper");
         foreach (var pair in r.Info)
             if (pair.Key == "resourceReferences" && pair.Value is List<string[]> references)
             {
                 foreach (var reference in references) Line("Reference", string.Join(" · ", reference));
             }
-            else Line(pair.Key, pair.Value ?? "—", pair.Key is "warning" or "review" or "linkIssue" or "scan" or "partialPE");
+            else if (pair.Key != "assessment")
+                Line(pair.Key, pair.Value ?? "—", pair.Key is "warning" or "review" or "linkIssue" or "scan" or "partialPE");
 
         // Insert plain text once. Only the application supplies the formatting.
         details.Text = text.ToString();
@@ -800,22 +854,14 @@ internal sealed class CiRPer : Form
             }
             string warnings = string.Join("   ", next.Warnings.Select(Clean));
             bool invalid = next.Records.Any(r => r.Error != null);
-            bool incomplete = warnings.Length > 0 || next.Rows.Any(r => r.Info.ContainsKey("scan") ||
-                r.Value("classification") is "Unresolved content" or "Uninspected content" ||
-                (r.PE == null && (HasIssue(r) || r.Kind == "UNKNOWN" ||
-                    r.Value("content") != null || r.Info.ContainsKey("review"))));
-            string summary = images == 0 ? "No executable files detected." :
-                $"Executable files: {images}   ·   Structure or context issues: {issues}   ·   Code safety: Not verified\n" +
-                $".NET assemblies with findings: {findings}   ·   Matching call sites: {calls}   ·   Incomplete analyses: {partial}";
+            bool review = issues != 0 || next.Rows.Any(r => r.PE == null && HasIssue(r) &&
+                (r.Value("review") != "Container interior not inspected" || !ConfirmedMetadata(r.Value("structure"))));
+            string summary = images == 0 ? "No PE detected in inspected data." :
+                $"PE images: {images}   ·   Images needing review: {issues}\n" +
+                $".NET assemblies with findings: {findings}   ·   Matching call sites: {calls}   ·   Incomplete IL analyses (incl. unresolved CLI): {partial}";
             if (operations != 0) summary += "\nOperations found · " + CodeInspection.Describe(operations);
-            string guidance = "";
-            if (invalid || incomplete)
-            {
-                guidance = "Clear Search. " + (next.Rows.Any(r => r.NeedsReview) ? "See Needs review. " : "") +
-                    (next.Rows.Any(r => r.Type == 50 && !r.NeedsReview && r.Value("content") != null)
-                        ? "See All for unverified Text records." : "Check All for other details.");
-                summary += (invalid ? " Range or integrity check failed. " : " Inspection incomplete. ") + guidance;
-            }
+            string guidance = review ? "See Needs review." : "";
+            if (review) summary += " " + guidance;
             string prefix = $"{Clean(next.FileName)}   ·   CRAP v{next.Version}   ·   {next.Size:N0} B   ·   Data at {next.DataStart}   ·   MD5 {next.Matched}/{next.Records.Count}\n" +
                 $"Package  {Clean(next.Name)}   ·   Version {next.PackageVersion}   ·   Main asset  {Clean(next.Main)}\n" +
                 "SHA-256  " + next.Sha256 + "\n";
@@ -824,7 +870,8 @@ internal sealed class CiRPer : Form
             header.SelectionFont = Font;
             header.SelectionColor = Primary;
             header.Select(0, summary.Length);
-            header.SelectionColor = images > 0 || invalid ? Warning : incomplete ? Attention : Normal;
+            header.SelectionColor = invalid || findings != 0 ? Warning :
+                review || warnings.Length > 0 ? Attention : Primary;
             if (warnings.Length > 0)
             {
                 header.Select(prefix.Length + summary.Length + 1, warnings.Length);
@@ -833,12 +880,11 @@ internal sealed class CiRPer : Form
             header.Select(0, 0);
             header.ScrollToCaret();
             ShowRows();
-            if (images > 0)
-                Message("Executable content requires review. Code safety has not been verified.   " +
-                    $"Assemblies with findings: {findings}   ·   Matching calls: {calls}   ·   Incomplete analyses: {partial}   " + warnings, true);
-            else if (invalid || incomplete)
+            if (warnings.Length > 0 || findings != 0 || partial != 0)
             {
-                Message(guidance + " " + warnings);
+                Message((findings == 0 && partial == 0 ? "" :
+                    $"IL findings in {findings} assemblies · Incomplete IL analyses (incl. unresolved CLI): {partial}. ") +
+                    guidance + " " + warnings);
                 status.ForeColor = invalid ? Warning : Attention;
             }
             else Message("ZIP includes hidden selections. Deselect All clears all selections.");

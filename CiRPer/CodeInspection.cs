@@ -16,6 +16,9 @@ internal sealed class CodeInspection
     internal string Summary { get; private set; }
     internal string Coverage { get; private set; }
     internal readonly List<string> Details = new();
+    internal List<(string Source, string Target, bool Interface)> Api;
+    internal int ApiCount;
+    internal string ApiIssue;
 
     // Only the framework opcode catalogue is reflected. No type from the image is loaded.
     private static readonly Dictionary<int, OpCode> Opcodes = new();
@@ -198,7 +201,7 @@ internal sealed class CodeInspection
 
     internal static CodeInspection Inspect(byte[] data, int start, string assembly, long[] rows, int[] widths,
         long[] offsets, int str, int blob, Dictionary<string, (long Begin, long End)> streams,
-        Func<long, long, long> map, bool ilOnly)
+        Func<long, long, long> map, bool ilOnly, string library)
     {
         var result = new CodeInspection();
         int methods = 0, constructors = 0, instructions = 0, sites = 0, declarations = 0;
@@ -919,13 +922,78 @@ internal sealed class CodeInspection
             $"Constructors declared: {constructors} · Bodyless declarations: {declarations} · Unsupported: {unsupported} · " +
             $"Operand errors: {operandIssues} · Extra sections not inspected: {extraSections} · " +
             $"Instructions: {instructions} · Call or jump sites: {sites} · Matched: {result.Calls}. " +
-            "Selected signatures only. Assembly references are declarations. No runtime or dependency analysis.";
+            "Selected signatures only. Assembly references are declarations. No runtime analysis or dependency resolution.";
         result.Summary = result.Calls > 0 ? "Operations found · " + Describe(result.Operations) :
-            result.Incomplete ? "" : "No matching calls found in the inspected code. Safety is not verified.";
+            result.Incomplete ? "" : "No matching calls found in the inspected code.";
         if (result.Incomplete)
             result.Summary = (result.Summary + "   Code inspection incomplete. Some operations could not be checked.").TrimStart();
         if (bodies == 0 && unsupported == 0 && rows[6] == declarations)
             result.Summary = "No IL bodies found. " + result.Summary;
+        if (library != null)
+        {
+            string scope = System.Text.RegularExpressions.Regex.Match(library,
+                @"\A([\w. -]{1,256})(?:, Version=\d+(?:\.\d+){3}, Culture=[\w-]+, PublicKeyToken=(?:null|[\da-fA-F]{16}))?\z").Groups[1].Value;
+            if (scope is "" or "mscorlib" or "netstandard" or "System" or "UnityEngine" or "Assembly-CSharp" or "ColossalManaged" ||
+                scope.StartsWith("System.", StringComparison.Ordinal) || scope.StartsWith("UnityEngine.", StringComparison.Ordinal))
+                return result;
+            int width = widths[9] - 2;
+            void Link(int id, Reader row, bool contract)
+            {
+                try
+                {
+                    int coded = Index(row, width);
+                    if ((coded & 3) == 2)
+                    {
+                        var spec = Blob(Index(Row(27, coded >> 2), blob));
+                        Check(spec.U8() == 0x15 && spec.U8() == 0x12);
+                        coded = Compressed(spec);
+                        int count = Compressed(spec);
+                        Check(count is >= 1 and <= 16);
+                        for (int i = 0; i < count; i++) SigType(spec, 1);
+                        Check(spec.Remaining == 0);
+                    }
+                    if ((coded & 3) == 0)
+                    {
+                        Check(coded == 0 ? !contract : (coded >> 2) <= rows[2]);
+                        return;
+                    }
+                    Check((coded & 3) == 1);
+                    var target = Reference(coded >> 2);
+                    if (target.Scope != scope) return;
+                    var definition = Row(2, id);
+                    if (id == 1 || (definition.U32() & 0x20) != 0) return;
+                    string source = TypeName(definition);
+                    if (++result.ApiCount <= 256)
+                        (result.Api ??= new()).Add(($"{source} [0x02{id:X6}]", target.Type, contract));
+                }
+                catch (Exception ex) when (DataError(ex) && heapBudget >= 0 && referenceBudget >= 0)
+                {
+                    result.ApiIssue ??= ex is InvalidOperationException
+                        ? "API inspection incomplete. A type declaration exceeded a reader limit."
+                        : "API inspection incomplete. A type declaration could not be resolved.";
+                }
+            }
+            try
+            {
+                Limit(rows[2] <= 2048 && rows[9] <= 4096 && heapBudget >= 0 && referenceBudget >= 0);
+                for (int id = 2; id <= rows[2]; id++)
+                {
+                    var type = Row(2, id);
+                    type.Skip(4 + 2 * str);
+                    Link(id, type, false);
+                }
+                for (int i = 1; i <= rows[9]; i++)
+                {
+                    var row = Row(9, i);
+                    Link(row.U16(), row, true);
+                }
+            }
+            catch (Exception ex) when (DataError(ex))
+            {
+                result.ApiIssue = (result.ApiIssue + (ex is InvalidOperationException
+                    ? " API inspection limit reached." : " API table read stopped.")).TrimStart();
+            }
+        }
         return result;
     }
 }

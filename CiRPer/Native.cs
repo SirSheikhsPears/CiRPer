@@ -62,7 +62,7 @@ internal static class Native
         return type;
     }
 
-    public static Props Inspect(Reader r, int version, Action<int, int, string, string, Props> emit)
+    public static Props Inspect(Reader r, int version, Action<int, int, string, string, Props> emit, out bool description)
     {
         var info = new Props();
         int offset = 0, blobs = 0;
@@ -368,9 +368,11 @@ internal static class Native
                 if (!r.ZerosLeft()) throw new InvalidDataException("Remaining record bytes");
                 emit(offset, r.Remaining, "UNKNOWN", "Zero-filled bytes after object", new Props { ["context"] = root });
             }
+            description = knownIdentity && root == "CustomAssetMetaData";
         }
         catch (InvalidDataException error)
         {
+            description = false;
             info["warning"] = $"{error.Message} (+{r.Position})";
             if (offset < r.Length)
                 emit(offset, r.Length - offset, "UNRESOLVED", context, new Props { ["warning"] = info["warning"] });

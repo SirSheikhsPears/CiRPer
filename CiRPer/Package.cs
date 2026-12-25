@@ -15,6 +15,13 @@ internal sealed class Resource
     public Dictionary<string, object> Info = new();
     public PeImage PE;
     internal int Type = -1;
+    internal int SourceCount;
+    internal Resource Prefab;
+    internal string AssetIssue;
+    internal Resource Entry;
+    internal Nrbf.Block Bytes;
+    internal string Library;
+    internal bool IsDescription;
     internal int End => Offset + Size;
     internal bool CanExport => Sha256 != null;
     internal string Value(string key) => Info.TryGetValue(key, out var value) ? value?.ToString() : null;

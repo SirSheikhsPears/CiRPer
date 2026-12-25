@@ -44,6 +44,20 @@ internal sealed partial class Package
         bool Complete(Resource r) => r.Error == null && r.Warning == null && !r.Info.ContainsKey("linkIssue");
         foreach (var source in Records)
         {
+            if (source.Type == 103 && source.IsDescription && source.Error == null)
+            {
+                if (!CompleteReferences(source))
+                    source.AssetIssue = "Invalid or repeated assetRef or asset type.";
+                else if (source.Value("assetRef") is string asset)
+                {
+                    var prefab = sums[asset].FirstOrDefault();
+                    if (Version < 3) source.AssetIssue = "Legacy assetRef unresolved.";
+                    else if (prefab == null) source.AssetIssue = "No local assetRef target.";
+                    else if (!Unique(source) || !Unique(prefab)) source.AssetIssue = "Ambiguous asset reference.";
+                    else if (!Valid(prefab, 1) || !Complete(prefab)) source.AssetIssue = "Incomplete or incompatible GameObject.";
+                    else source.Prefab = prefab;
+                }
+            }
             if (!Complete(source)) continue;
             bool custom = source.Value("root") == "CustomAssetMetaData";
             if ((source.Type == 103) != custom)
@@ -65,6 +79,8 @@ internal sealed partial class Package
                 continue;
             }
             note(source, "target", "#" + target.Index);
+            target.Prefab = source.Prefab;
+            target.SourceCount++;
             if (!target.Info.ContainsKey("linkedBy"))
                 note(target, "linkedBy", "CustomAssetMetaData #" + source.Index + " via userDataRef");
         }
@@ -142,7 +158,7 @@ internal sealed partial class Package
 
         if (owner.Type is >= 1 and <= 4 or >= 100)
         {
-            var info = Native.Inspect(new Reader(data, owner.Offset, owner.Size), Version, Emit);
+            var info = Native.Inspect(new Reader(data, owner.Offset, owner.Size), Version, Emit, out owner.IsDescription);
             foreach (var pair in info) owner.Info[pair.Key] = pair.Value;
             owner.Warning = owner.Value("warning");
             string root = owner.Value("root");
@@ -181,7 +197,7 @@ internal sealed partial class Package
                     return true;
                 }
                 var arrays = Nrbf.Inspect(new Reader(data, block.Offset, block.Size), out var summary, out var warning,
-                    adaptive ? Track : null, out bool complete);
+                    adaptive ? Track : null, out bool complete, out block.Library);
                 if (adaptive && (!complete || warning != null)) relationshipPartial = true;
                 block.Layer = "metadata";
                 block.Info["summary"] = summary;
@@ -194,6 +210,7 @@ internal sealed partial class Package
                     {
                         Name = (a.Scripted ? "Scripted Flags · #" : "Byte[] #") + a.Id,
                         Offset = block.Offset + a.Offset, Size = a.Size,
+                        Entry = block, Bytes = a,
                         Info = { ["key"] = block.Name, ["context"] = block.Value("context"),
                             ["path"] = a.Path, ["objectId"] = a.Id, ["scripted"] = a.Scripted }
                     }, block);
@@ -235,7 +252,10 @@ internal sealed partial class Package
                 if (range.Offset <= p) { block = range; stop = Math.Min(stop, range.End); }
                 else stop = Math.Min(stop, range.Offset);
             }
-            var pe = PeImage.Parse(data, p, stop, out bool signature);
+            string library = p == block.Offset && block.Info.ContainsKey("valueRange") &&
+                block.Bytes is { Reachable: true, Ambiguous: false }
+                ? block.Bytes.Library : null;
+            var pe = PeImage.Parse(data, p, stop, library, out bool signature);
             if (pe == null)
             {
                 if (signature)
@@ -249,6 +269,7 @@ internal sealed partial class Package
             if (++images > 256) throw new InvalidDataException("PE image count limit exceeded.");
             bool exact = p == block.Offset && pe.Size == block.Size;
             var row = new Resource { Name = pe.Name ?? block.Name, Layer = "file", Offset = p, Size = pe.Size,
+                Entry = block.Entry ?? (slot == block ? slot : null), Bytes = block.Bytes,
                 Kind = pe.Kind, PE = pe, Warning = pe.Warning, Info = new Dictionary<string, object>(block.Info) };
             // Do not copy findings about a different image in the enclosing block.
             row.Info.Remove("partialPE");

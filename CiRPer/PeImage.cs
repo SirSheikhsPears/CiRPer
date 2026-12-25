@@ -23,7 +23,7 @@ internal sealed class PeImage
 
     // Offsets below are relative to the candidate. Keep arithmetic in Int64
     // until the range has been checked against the enclosing CRP block.
-    public static PeImage Parse(byte[] bytes, int start, int stop, out bool signature)
+    public static PeImage Parse(byte[] bytes, int start, int stop, string library, out bool signature)
     {
         signature = false;
         if (start < 0 || stop > bytes.Length || stop < start || stop - start < 64 ||
@@ -221,7 +221,7 @@ internal sealed class PeImage
             image.Mvid = new Guid(mvid).ToString("D");
             image.References = references;
             image.Code = CodeInspection.Inspect(bytes, start, name, rows, widths, offsets, str, blob,
-                streams, Map, (U32(cor + 16) & 1) != 0);
+                streams, Map, (U32(cor + 16) & 1) != 0, image.Size == available ? library : null);
             // Optional original filename. It must never become an export path.
             if (ReadIndex(offsets[0] + 2, str) != 0)
                 image.ModuleName = NameAt(offsets[0] + 2);
