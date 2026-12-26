@@ -11,7 +11,7 @@
     <AssemblyTitle>CiRPer</AssemblyTitle>
     <Product>CiRPer — Cities: Skylines CRP inspector · extractor · reader</Product>
     <Description>$(Product)</Description>
-    <Version>0.6.1.0</Version>
+    <Version>0.6.2.0</Version>
     <AssemblyVersion>$(Version)</AssemblyVersion>
     <FileVersion>$(Version)</FileVersion>
     <InformationalVersion>$(Version)</InformationalVersion>
@@ -31,4 +31,13 @@
     <Reference Include="System.IO.Compression" />
     <Reference Include="System.Web.Extensions" />
   </ItemGroup>
+  <Import Project="CiRPer.Deploy.user" Condition="Exists('CiRPer.Deploy.user')" />
+  <Target Name="DeployCiRPer" AfterTargets="Build"
+          Condition="'$(Configuration)|$(Platform)' == 'Release|x64' and '$(DesignTimeBuild)' != 'true' and '$(CiRPerDeployRoot)' != ''">
+    <PropertyGroup>
+      <CiRPerDeployDir>$(CiRPerDeployRoot)\CiRPer $(Version)</CiRPerDeployDir>
+    </PropertyGroup>
+    <Copy SourceFiles="$(TargetPath);$(TargetPath).config" DestinationFolder="$(CiRPerDeployDir)" />
+    <Message Importance="high" Text="CiRPer deployed to $(CiRPerDeployDir)" />
+  </Target>
 </Project>
