@@ -73,7 +73,7 @@ internal sealed partial class Package
     private readonly Dictionary<Resource, string> imageFormats = new();
 
     // Network parts share (Source, Part). A GameObject points to another object, not a renderer slot.
-    private IEnumerable<object> ModelPairs(Dictionary<Resource, string> paths)
+    private IEnumerable<(object Record, int? Detail, int? Lod)> ModelPairs(Dictionary<Resource, string> paths)
     {
         var uses = relationships.Where(p => p.Key.Type == 4).SelectMany(p => p.Value)
             .Where(b => b.Property == null && b.Model.Role != null).ToLookup(b => b.Model.Source.Value);
@@ -94,8 +94,9 @@ internal sealed partial class Package
                 var first = part.First();
                 var last = part.Last();
                 if (first.Model.Role == last.Model.Role) continue;
-                yield return new { detail = End(first.Model.Role == "DETAIL" ? first : last),
-                    lod = End(first.Model.Role == "LOD" ? first : last) };
+                var detail = first.Model.Role == "DETAIL" ? first : last;
+                var lod = first.Model.Role == "LOD" ? first : last;
+                yield return (new { detail = End(detail), lod = End(lod) }, detail.Mesh.Index, lod.Mesh.Index);
             }
         }
         foreach (var (detail, lod) in lodObjects)
@@ -103,8 +104,147 @@ internal sealed partial class Package
             {
                 renderers.TryGetValue(detail, out int? detailMesh);
                 renderers.TryGetValue(lod, out int? lodMesh);
-                yield return new { detailSource = detail, lodSource = lod, field = "m_lodObject", detailMesh, lodMesh };
+                yield return (new { detailSource = detail, lodSource = lod, field = "m_lodObject", detailMesh, lodMesh },
+                    detailMesh, lodMesh);
             }
+    }
+
+    private void PlanMaps(ZipPlan plan)
+    {
+        var roots = plan.Pairs?.Where(p => p.Detail.HasValue && p.Lod.HasValue &&
+                plan.Paths.ContainsKey(Records[p.Detail.Value]) && plan.Paths.ContainsKey(Records[p.Lod.Value]))
+            .GroupBy(p => p.Lod.Value).ToDictionary(g => g.Key, g =>
+                g.All(p => p.Detail == g.First().Detail) ? g.First().Detail : null);
+        var details = roots == null ? null : new HashSet<int?>(roots.Values);
+        var uses = new List<(int Rank, Resource Material, Resource Mesh, string Role, string Stem,
+            string Mask, Resource Main, Resource Xys, Resource Packed)>();
+
+        foreach (var material in plan.Originals.Where(r => r.Type == 2))
+        {
+            string label = $"Material #{material.Index}";
+            if (material.NeedsReview || !Valid(material, 2) || !CompleteReferences(material))
+            {
+                plan.MapNotes.Add(label + " · Unconfirmed material or links.");
+                continue;
+            }
+            relationships.TryGetValue(material, out var links);
+            var slots = links?.TakeWhile(b => b.Use == null).ToDictionary(b => b.Property);
+            if (slots == null || slots.Values.All(b => b.Missing is "Explicit null" or "Not assigned"))
+            {
+                plan.MapNotes.Add(label + ((slots?.Count ?? 0) == References(material, "texture").Count()
+                    ? " · No texture assigned" : " · Unconfirmed material or links."));
+                continue;
+            }
+            string shader = material.Value("shader");
+            string mask = shader switch
+            {
+                "Custom/Net/Road" or "Custom/Net/RoadBridge" or "Custom/Net/Train" or "Custom/Net/TrainBridge" or
+                    "Custom/Net/Fence" or "Custom/Net/Metro" or "Custom/Net/Water" => "_APRMap",
+                "Custom/Buildings/Building/Default" or "Custom/Buildings/Building/AnimUV" or
+                    "Custom/Buildings/Building/Basement" or "Custom/Buildings/Building/Construction" or
+                    "Custom/Buildings/Building/Fence" or "Custom/Buildings/Building/Floating" or
+                    "Custom/Buildings/Building/NoBase" or "Custom/Buildings/Building/Water" or
+                    "Custom/Buildings/Building/WaterFlow" or "Custom/Buildings/Building/WindTurbine" or
+                    "Custom/Props/Prop/Default" or "Custom/Props/Prop/AnimUV" or "Custom/Props/Prop/Fence" or
+                    "Custom/Props/Prop/Flag" or "Custom/Props/Prop/Floating" or "Custom/Props/Prop/Rotating" or
+                    "Custom/Props/Prop/TrafficLight" or "Custom/Props/Decal/Blend" or "Custom/Props/Decal/Solid" or
+                    "Custom/Props/Decal/Scene" or "Custom/Citizens/Citizen/Default" or "Custom/Citizens/Citizen/Underground" or
+                    "Custom/Vehicles/Vehicle/Default" or "Custom/Vehicles/Vehicle/Aircraft" or
+                    "Custom/Vehicles/Vehicle/Billboard" or "Custom/Vehicles/Vehicle/Rotors" or
+                    "Custom/Vehicles/Vehicle/Ship" or "Custom/Vehicles/Vehicle/Train" or
+                    "Custom/Vehicles/Vehicle/Underground" => "_ACIMap",
+                "Custom/Trees/Default" => "_XYCAMap",
+                "Custom/Particles/Additive (Soft)" or "Legacy Shaders/Diffuse" => "",
+                _ => null
+            };
+            if (mask == null)
+            {
+                plan.MapNotes.Add(label + (shader == "Custom/Net/Electricity"
+                    ? " · No import maps for this shader" : " · Unsupported shader."));
+                continue;
+            }
+            Resource Source(string property)
+            {
+                string reason;
+                if (!slots.TryGetValue(property, out var link)) reason = "No binding confirmed";
+                else if (link.Texture == null) reason = link.Missing;
+                else if (TextureImage(link.Texture) is not Resource image) reason = "No unique image";
+                else if (image.Kind != "DDS") reason = "Not DDS";
+                else if (ImageSuffix(image) == null) reason = "Incomplete, unsupported or BIN only";
+                else if (!plan.Paths.ContainsKey(image)) reason = "Excluded from ZIP";
+                else if ((char)data[image.Offset + 87] is not ('1' or '5')) reason = "Expected DXT1 or DXT5";
+                else return image;
+                plan.MapNotes.Add($"{label} · {property} · {reason}");
+                return null;
+            }
+            bool xysSlot = mask is "_APRMap" or "_ACIMap";
+            foreach (string slot in slots.Keys)
+                if (slot != mask && (slot is "_ACIMap" or "_APRMap" or "_XYCAMap" or "_CCCMap" ||
+                    slot == "_XYSMap" && !xysSlot))
+                    plan.MapNotes.Add($"{label} · {slot} · Not supported for this shader");
+            var main = Source("_MainTex");
+            var xys = xysSlot ? Source("_XYSMap") : null;
+            var packed = mask.Length == 0 ? null : Source(mask);
+            if (main == null && xys == null && packed == null) continue;
+
+            var models = links.Where(b => b.Mesh != null && plan.Paths.ContainsKey(b.Mesh))
+                .Select(b => (b.Mesh, Role: b.Model.Role ?? "unspecified")).Distinct().ToList();
+            if (models.Count == 0)
+                models.Add((null, ModelRole(material) switch { "detail" => "DETAIL", "lod" => "LOD", _ => "unspecified" }));
+            foreach (var (mesh, role) in models)
+            {
+                int rank = 2;
+                string stem = $"Material-{material.Index}";
+                if (mesh != null && role != "unspecified")
+                {
+                    var root = mesh;
+                    rank = role == "DETAIL" && details.Contains(mesh.Index) ? 0 : 1;
+                    if (role == "LOD" && roots.TryGetValue(mesh.Index.Value, out int? id))
+                    {
+                        if (id.HasValue) { root = Records[id.Value]; rank = 0; }
+                        else plan.MapNotes.Add($"Mesh #{mesh.Index} · Multiple DETAIL partners. Match names manually.");
+                    }
+                    stem = Stem(ObjectName(root), "Model") + "-m" + root.Index;
+                }
+                uses.Add((rank, material, mesh, role, stem, mask, main, xys, packed));
+            }
+        }
+
+        // A selected pair names the set before a lone model or a material-only selection.
+        var sets = new Dictionary<(string Role, string Mask, string Main, string Xys, string Packed), string>();
+        var targets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        static string Key(Resource image) => image == null ? null : image.Sha256 + "-" + image.Size;
+        foreach (var (_, material, mesh, role, stem, mask, main, xys, packed) in
+            uses.OrderBy(u => u.Rank).ThenBy(u => u.Material.Index).ThenBy(u => u.Mesh?.Index))
+        {
+            var key = (role, mask, Key(main), Key(xys), Key(packed));
+            bool first = !sets.TryGetValue(key, out string set);
+            string suffix = role == "LOD" ? "_lod" : "";
+            string target = stem + suffix;
+            if (!targets.TryGetValue(target, out string prior)) targets.Add(target, set ?? target);
+            else if (prior != set) target = stem + "-t" + material.Index + suffix;
+            if (first)
+            {
+                set = target;
+                sets.Add(key, set);
+                void Add(Resource image, string property, string channels)
+                {
+                    if (image == null) return;
+                    foreach (char c in channels)
+                        plan.Maps.Add((image, $"derived/{set}_{c}.png", set, role, property, c));
+                }
+                Add(main, "_MainTex", "d");
+                Add(xys, "_XYSMap", "ns");
+                if (packed != null && mask == "_XYCAMap")
+                {
+                    bool alpha = data[packed.Offset + 87] == '5' || (data[packed.Offset + 80] & 1) != 0;
+                    Add(packed, mask, alpha ? "nca" : "nc");
+                    if (!alpha) plan.MapNotes.Add($"{set} · XYCA has no confirmed alpha channel.");
+                }
+                else Add(packed, mask, mask == "_APRMap" ? "apr" : "aci");
+            }
+            plan.MapUses.Add((mesh, material, role, set, target));
+        }
     }
 
     internal void IncludeLinks(HashSet<Resource> manual, HashSet<Resource> selected, HashSet<Resource> excluded)

@@ -26,6 +26,8 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="CiRPer.Logo.png" LogicalName="CrpInspector.CiRPer.Logo.png" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="WindowsBase" />
     <Reference Include="System.IO.Compression" />
     <Reference Include="System.Web.Extensions" />
   </ItemGroup>

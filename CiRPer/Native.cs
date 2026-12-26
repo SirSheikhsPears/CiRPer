@@ -45,7 +45,7 @@ internal static class Native
     private const string AnimatorSet = "System.Collections.Generic.HashSet`1[[System.Int32, mscorlib, " +
         "Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]], System.Core, " +
         "Version=3.5.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089";
-    private static string Header(Reader r, out bool canonical)
+    private static string Header(Reader r, out bool canonical, Props component = null)
     {
         canonical = false;
         if (r.Bool()) return null;
@@ -66,7 +66,20 @@ internal static class Native
             type.StartsWith("UnityEngine.", StringComparison.Ordinal) ? "UnityEngine" :
             type.StartsWith("ColossalFramework.", StringComparison.Ordinal) ? "ColossalManaged" : "Assembly-CSharp";
         if (type.Length == 0 || names.Length < 2 || names[1] != assembly)
-            throw new InvalidDataException("Unknown type " + Reader.Clip(aqn, 150));
+        {
+            // Only a GameObject component may declare an external AI. Fields keep the strict header rules.
+            var ai = component != null && assembly == "Assembly-CSharp" && names.Length == 3 &&
+                type.EndsWith("AI", StringComparison.Ordinal) ? Regex.Match(aqn,
+                @"\A(?:[\p{L}_]\w*[.+])*[\p{L}_]\w*AI, " +
+                @"(?!(?i:mscorlib|System|UnityEngine|ColossalManaged|Assembly-CSharp)[.,])" +
+                @"(?<library>[\w-]+(?:[. ][\w-]+)*), Version=(?<version>[0-9]{1,5}(?:\.[0-9]{1,5}){3}), " +
+                @"Culture=neutral, PublicKeyToken=(?:null|[0-9a-fA-F]{16})\z") : null;
+            if (ai?.Success != true || !Version.TryParse(ai.Groups["version"].Value, out var version) ||
+                version.Major > 65535 || version.Minor > 65535 || version.Build > 65535 || version.Revision > 65535)
+                throw new InvalidDataException("Unknown type " + Reader.Clip(aqn, 150));
+            component["aiAssembly"] = ai.Groups["library"].Value;
+            component["aiVersion"] = ai.Groups["version"].Value;
+        }
         if (type is "CustomAssetMetaData" or "AssetDataWrapper+UserAssetData" or "ColossalFramework.Packaging.Package+Asset")
             canonical = names.Length == 3 && Regex.IsMatch(names[2],
                 @"\AVersion=[0-9]+(?:\.[0-9]+){3}, Culture=neutral, PublicKeyToken=null\z");
@@ -81,6 +94,7 @@ internal static class Native
         string key = null;
         string context = "UNKNOWN";
         int referenceBudget = 65536;
+        Props pendingAI = null;
 
         // Capture existing reads only; do not extend the native parser's read range.
         void Capture(Props summary, params string[] reference)
@@ -316,10 +330,10 @@ internal static class Native
             {
                 offset = r.Position;
                 context = $"GameObject[{i}]";
-                string component = Header(r, out _);
+                var details = new Props();
+                string component = Header(r, out _, details);
                 if (component == null) continue;
                 context = component;
-                var details = new Props();
                 switch (component)
                 {
                     case "UnityEngine.Transform": r.Skip(40); break;
@@ -336,7 +350,11 @@ internal static class Native
                         if (component is not ("BuildingInfoSub" or "VehicleInfoSub") &&
                             !component.EndsWith("Info", StringComparison.Ordinal) && !component.EndsWith("AI", StringComparison.Ordinal))
                             throw new InvalidDataException("Unknown component");
+                        if (details.ContainsKey("aiAssembly")) pendingAI = details;
                         Fields(component, details);
+                        if (pendingAI != null && i == count - 1 && !r.ZerosLeft())
+                            throw new InvalidDataException("Remaining bytes after external AI");
+                        pendingAI = null;
                         break;
                 }
                 emit(offset, r.Position - offset, "COMPONENT", component, details);
@@ -410,7 +428,15 @@ internal static class Native
             }
             info["warning"] = $"{error.Message} (+{r.Position})";
             if (offset < r.Length)
-                emit(offset, r.Length - offset, "UNRESOLVED", context, new Props { ["warning"] = info["warning"] });
+            {
+                var failure = new Props { ["warning"] = info["warning"] };
+                if (pendingAI != null)
+                {
+                    failure["aiAssembly"] = pendingAI["aiAssembly"];
+                    failure["aiVersion"] = pendingAI["aiVersion"];
+                }
+                emit(offset, r.Length - offset, "UNRESOLVED", context, failure);
+            }
         }
         return info;
     }

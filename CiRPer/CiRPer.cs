@@ -53,8 +53,11 @@ internal sealed class CiRPer : Form
     private readonly Label counter = new() { AutoSize = true, ForeColor = Secondary, Margin = new Padding(6, 3, 0, 0) };
     private readonly Button open = ActionButton("Open CRP", Headings);
     private readonly Button export = ActionButton("Export Selected to ZIP", Accent);
-    private readonly CheckBox obj = new() { Text = "ADD OBJ" };
-    private readonly CheckBox json = new() { Text = "ADD MATERIAL INFO (JSON)" };
+    private readonly Button expand = ActionButton("Expand All", Headings);
+    private readonly ExportOption obj = new() { Text = "ADD OBJ" };
+    private readonly ExportOption json = new() { Text = "ADD MATERIAL INFO (JSON)" };
+    private readonly ExportOption maps = new() { Text = "ADD PNG TEXTURES" };
+    private readonly ExportOption constant = new() { Round = true, Checked = true, Text = "normal map: Z=255" };
     private readonly Button zipTab = ActionButton("ZIP Contents   (0)", Surface);
     private readonly ListBox contents = new() { Dock = DockStyle.Fill, DrawMode = DrawMode.OwnerDrawVariable,
         IntegralHeight = false, BackColor = Surface, ForeColor = Primary, BorderStyle = BorderStyle.None,
@@ -77,7 +80,10 @@ internal sealed class CiRPer : Form
     private readonly HashSet<int> expandable = new(), expanded = new();
     private List<Resource> matches = new(), shown = new();
     private Package package;
-    private bool busy;
+    private readonly Panel sample = new() { Dock = DockStyle.Top, Visible = false, AccessibleName = "Resource preview" };
+    private Bitmap thumbnail;
+    private Resource picked, wanted;
+    private bool busy, listing, decoding;
 
     private static RichTextBox Readout() => new()
     {
@@ -86,12 +92,108 @@ internal sealed class CiRPer : Form
         DetectUrls = false, EnableAutoDragDrop = false
     };
 
-    private static Button ActionButton(string caption, Color color) => new()
+    private static Button ActionButton(string caption, Color color)
     {
-        Text = caption, AutoSize = true, FlatStyle = FlatStyle.Flat,
-        BackColor = color, ForeColor = Primary, Padding = new Padding(8, 2, 8, 2),
-        FlatAppearance = { BorderSize = 0 }, UseVisualStyleBackColor = false, Cursor = Cursors.Hand
-    };
+        var button = new Button
+        {
+            Text = caption, AutoSize = true, FlatStyle = FlatStyle.Flat,
+            BackColor = color, ForeColor = Primary, Padding = new Padding(8, 2, 8, 2),
+            FlatAppearance = { BorderSize = 0 }, UseVisualStyleBackColor = false, Cursor = Cursors.Hand
+        };
+        button.Paint += (_, e) =>
+        {
+            if (button.Enabled) return;
+            e.Graphics.Clear(color);
+            TextRenderer.DrawText(e.Graphics, button.Text, button.Font, button.ClientRectangle,
+                color == Accent ? Canvas : Secondary, TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        };
+        return button;
+    }
+
+    private sealed class ExportOption : CheckBox
+    {
+        internal bool Round;
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Canvas);
+            float scale = g.DpiX / 96f;
+            int side = (int)Math.Round((Round ? 17 : 16) * scale);
+            var box = new Rectangle(1, (Height - side) / 2, side, side);
+            bool filled = Checked && (Enabled || Round);
+            Color ink = Enabled ? Primary : Color.FromArgb(149, 156, 159);
+            if (filled)
+            {
+                using var brush = new SolidBrush(!Round ? Accent : Enabled ? Color.FromArgb(128, 128, 255) :
+                    Color.FromArgb(79, 79, 150));
+                if (Round) { g.SmoothingMode = SmoothingMode.AntiAlias; g.FillEllipse(brush, box); }
+                else g.FillRectangle(brush, box);
+            }
+            else
+            {
+                using var pen = new Pen(Enabled ? ZipMuted : Color.FromArgb(100, 107, 112), 1.5f * scale);
+                if (Round) { g.SmoothingMode = SmoothingMode.AntiAlias; g.DrawEllipse(pen, box); }
+                else g.DrawRectangle(pen, box);
+            }
+            int x = box.Right + (int)Math.Round(9 * scale);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(x, 0, Math.Max(0, Width - x), Height), ink,
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, ClientRectangle, Primary, Canvas);
+        }
+    }
+
+    private Panel ExportOptions(Control host)
+    {
+        var bar = new Panel { Dock = DockStyle.Top, BackColor = Canvas, AutoScroll = true };
+        var fbx = new ExportOption { Text = "ADD FBX", Enabled = false };
+        export.ForeColor = Canvas;
+        export.AutoSize = false;
+        bar.Controls.AddRange(new Control[] { obj, json, export, fbx, maps, constant });
+        void Arrange()
+        {
+            int Px(int n) => (int)Math.Round(n * bar.DeviceDpi / 96.0);
+            int TextWidth(string text) => TextRenderer.MeasureText(text, Font).Width;
+            int row = Math.Max(Px(34), Font.Height + Px(8)), dy = row + Px(6);
+            int a = Math.Max(Px(88), Px(25) + TextWidth(obj.Text));
+            int b = Math.Max(Px(185), Px(25) + TextWidth(json.Text));
+            int c = Math.Max(Px(172), Math.Max(TextWidth(export.Text) + Px(20), TextWidth("normal map: Z calculated") + Px(26)));
+            int w = host.DisplayRectangle.Width;
+            bool wide = w >= Px(62) + Math.Max(a, Px(104)) + Math.Max(b, Px(227)) + c;
+            int x = wide ? Px(19) : Px(8), gap = wide ? Px(12) : Px(8), y = wide ? Px(18) : Px(6);
+            if (wide) { a = Math.Max(a, Px(104)); b = Math.Max(b, Px(227)); }
+            int mid = x + a + gap, end = wide ? mid + b + gap : x;
+            int span = wide ? w - x - end : Math.Max(w - 2 * x, a + gap + b);
+            int bottom = wide ? y : y + 2 * dy;
+            bar.SuspendLayout();
+            bar.AutoScrollPosition = Point.Empty;
+            obj.SetBounds(x, y, a, row);
+            fbx.SetBounds(x, y + dy, a, row);
+            json.SetBounds(mid, y, b, row);
+            maps.SetBounds(mid, y + dy, b, row);
+            export.SetBounds(end, bottom, span, row);
+            int cw = wide ? span : Math.Min(span, c);
+            constant.SetBounds(end + (span - cw) / 2, bottom + dy, cw, row);
+            int height = bottom + dy + row + y + (end + span > w ? SystemInformation.HorizontalScrollBarHeight : 0);
+            bar.Height = Math.Min(height, Math.Max(row + Px(20), host.ClientSize.Height / 2));
+            bar.ResumeLayout();
+        }
+        host.SizeChanged += (_, _) => Arrange();
+        bar.DpiChangedAfterParent += (_, _) => Arrange();
+        maps.CheckedChanged += (_, _) =>
+        {
+            constant.Enabled = maps.Checked && maps.Enabled;
+            Replan();
+        };
+        constant.CheckedChanged += (_, _) =>
+        {
+            constant.Text = constant.Checked ? "normal map: Z=255" : "normal map: Z calculated";
+            if (maps.Checked) Replan();
+        };
+        bar.HandleCreated += (_, _) => Arrange();
+        return bar;
+    }
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("dwmapi.dll", ExactSpelling = true)]
@@ -141,9 +243,9 @@ internal sealed class CiRPer : Form
         MinimumSize = new Size(850, 530);
         ClientSize = new Size(1560, 830);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14, 8, 14, 8),
-            ColumnCount = 1, RowCount = 5 };
+            ColumnCount = 1, RowCount = 4 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        foreach (int height in new[] { 80, 78, 51, 0, 32 })
+        foreach (int height in new[] { 80, 116, 0, 32 })
             layout.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
         var title = new TableLayoutPanel { ColumnCount = 4, RowCount = 1, Dock = DockStyle.Fill,
             Margin = new Padding(3, 0, 3, 0) };
@@ -177,11 +279,12 @@ internal sealed class CiRPer : Form
             return (Path: path, Bounds: bounds, Brush: new SolidBrush(ColorTranslator.FromHtml(part.Ink)));
         }).ToArray();
         const int breakAt = 2; // After CRP.
-        float inkTop = runs.Min(r => r.Bounds.Top);
-        float inkHeight = runs.Max(r => r.Bounds.Bottom) - inkTop;
-        float fullWidth = runs.Last().Bounds.Right - runs[0].Bounds.Left;
-        float stackedWidth = Math.Max(runs[breakAt - 1].Bounds.Right - runs[0].Bounds.Left,
-            runs.Last().Bounds.Right - runs[breakAt].Bounds.Left);
+        var mainInk = RectangleF.Union(runs[0].Bounds, runs[1].Bounds);
+        var roles = runs.Skip(breakAt).Select(r => r.Bounds).Aggregate(RectangleF.Union);
+        float baseline = family.GetCellAscent(FontStyle.Regular);
+        float mainScale = 37 / mainInk.Height, roleScale = 22 / roles.Height;
+        float mainWidth = mainInk.Width * mainScale, roleWidth = roles.Width * roleScale;
+        float fullWidth = mainWidth + 12 + roleWidth, stackedWidth = Math.Max(mainWidth, roleWidth);
         Icon logo = null;
         uint frame = 0;
         brand.Disposed += (_, _) =>
@@ -219,34 +322,28 @@ internal sealed class CiRPer : Form
             float width = brand.ClientSize.Width - side - 2 * gap - 1;
             if (width <= 0) return;
             float logoWidth = side * (float)wordmark.Width / wordmark.Height;
-            // Keep the full logo until even two lines cannot fit at 20 logical pixels.
-            float threshold = 20 * scale / inkHeight;
-            bool wrap = logoWidth + fullWidth * threshold > width;
-            if (wrap) logoWidth *= Math.Min(1f, width / (logoWidth + stackedWidth * threshold));
+            float unit = side / 64f;
+            bool wrap = logoWidth + fullWidth * unit > width;
+            if (wrap) logoWidth *= Math.Min(1f, width / (logoWidth + stackedWidth * unit * 0.6f));
             float logoHeight = logoWidth * wordmark.Height / wordmark.Width;
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.DrawImage(wordmark, side + gap, y + (side - logoHeight) / 2, logoWidth, logoHeight);
 
             float x = side + 2 * gap + logoWidth;
-            float lineGap = wrap ? side / 16f : 0;
-            float k = Math.Min((side - lineGap) / (2 * inkHeight),
-                (width - logoWidth) / (wrap ? stackedWidth : fullWidth));
-            void Draw(int from, int to, float top)
+            float k = Math.Min(unit, (width - logoWidth) / (wrap ? stackedWidth : fullWidth));
+            float top = y + side - (wrap ? 63 : 37) * k;
+            void Draw(int from, int to, RectangleF ink, float factor, float left, float at)
             {
                 var state = g.Save();
-                g.TranslateTransform(x - k * runs[from].Bounds.Left, top - k * inkTop);
-                g.ScaleTransform(k, k);
+                g.TranslateTransform(left - k * factor * ink.Left, at - k * factor * ink.Top);
+                g.ScaleTransform(k * factor, k * factor);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 for (int i = from; i < to; i++) g.FillPath(runs[i].Brush, runs[i].Path);
                 g.Restore(state);
             }
-            if (wrap)
-            {
-                float middle = y + side / 2f;
-                Draw(0, breakAt, middle - lineGap / 2 - k * inkHeight);
-                Draw(breakAt, runs.Length, middle + lineGap / 2);
-            }
-            else Draw(0, runs.Length, y + side - k * inkHeight);
+            Draw(0, breakAt, mainInk, mainScale, x, top);
+            Draw(breakAt, runs.Length, roles, roleScale, wrap ? x : x + k * (mainWidth + 12),
+                top + k * (wrap ? 41 : (baseline - mainInk.Top) * mainScale - (baseline - roles.Top) * roleScale));
         };
         title.Controls.Add(brand, 0, 0);
         open.Anchor = AnchorStyles.Left;
@@ -284,22 +381,11 @@ internal sealed class CiRPer : Form
         summaryBar.Controls.Add(header);
         summaryBar.Controls.Add(file);
         layout.Controls.Add(summaryBar, 0, 1);
+        void FitHeader() => layout.RowStyles[1].Height = 6 * header.Font.Height +
+            summaryBar.Margin.Vertical + 8 * header.DeviceDpi / 96;
+        header.DpiChangedAfterParent += (_, _) => FitHeader();
+        Shown += (_, _) => FitHeader();
 
-        var options = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, AutoScroll = true };
-        options.Controls.Add(new Label { Text = "Export options", AutoSize = true, Margin = new Padding(3, 8, 12, 0) });
-        foreach (var option in new[] { obj, new CheckBox { Text = "ADD FBX", Enabled = false }, json,
-            new CheckBox { Text = "ADD TEXTURE MAPS", Enabled = false } })
-        {
-            option.AutoSize = true;
-            option.Margin = new Padding(6, 7, 12, 0);
-            options.Controls.Add(option);
-        }
-        export.ForeColor = Canvas;
-        export.Dock = DockStyle.Right;
-        var outputBar = new Panel { Dock = DockStyle.Fill };
-        outputBar.Controls.Add(options);
-        outputBar.Controls.Add(export);
-        layout.Controls.Add(outputBar, 0, 2);
         filter.Items.AddRange(new[] { "All", "Needs review", "Meshes", "Textures", "Materials",
             "Index", "Objects", "Metadata", "Files", "PE / .NET" });
         filter.SelectedItem = "All";
@@ -318,11 +404,12 @@ internal sealed class CiRPer : Form
         var all = ActionButton("Select All", Headings);
         var none = ActionButton("Deselect All", Headings);
         tools.Controls.AddRange(new Control[] { filter, new Label { Text = "Search", ForeColor = Secondary, AutoSize = true,
-            Margin = new Padding(8, 7, 0, 0) }, search, all, none, counter });
+            Margin = new Padding(8, 7, 0, 0) }, search, expand, all, none, counter });
         tools.Dock = DockStyle.Top;
-        tools.Height = 50;
+        tools.Height = 58;
         var split = new SplitContainer { Dock = DockStyle.Fill, Size = new Size(1500, 530),
-            SplitterWidth = 6, SplitterDistance = 975, Panel1MinSize = 350, Panel2MinSize = 235, BackColor = Canvas };
+            SplitterWidth = 6, SplitterDistance = 900, Panel1MinSize = 350, Panel2MinSize = 320, BackColor = Canvas };
+        var options = ExportOptions(split.Panel2);
         BuildGrid();
         foreach (var control in new Control[] { header, details, search, filter, tools, contents, options }.Concat(grid.Controls.OfType<ScrollBar>()))
             control.HandleCreated += (_, _) => SetWindowTheme(control.Handle, "DarkMode_Explorer", null);
@@ -350,6 +437,22 @@ internal sealed class CiRPer : Form
         review.Dock = DockStyle.Bottom;
         var detailPage = new Panel { Dock = DockStyle.Fill };
         detailPage.Controls.Add(details);
+        detailPage.Controls.Add(sample);
+        detailPage.SizeChanged += (_, _) => sample.Height = Math.Min(256,
+            Math.Max(0, (detailPage.ClientSize.Height - review.Height) / 2));
+        sample.Paint += (_, e) =>
+        {
+            if (thumbnail == null || sample.Width <= 0 || sample.Height <= 0) return;
+            float zoom = Math.Min((float)sample.Width / thumbnail.Width, (float)sample.Height / thumbnail.Height);
+            int w = Math.Max(1, (int)(zoom * thumbnail.Width)), h = Math.Max(1, (int)(zoom * thumbnail.Height));
+            var area = new Rectangle((sample.Width - w) / 2, (sample.Height - h) / 2, w, h);
+            using var checks = new HatchBrush(HatchStyle.LargeCheckerBoard, Headings, Secondary);
+            e.Graphics.FillRectangle(checks, area);
+            e.Graphics.InterpolationMode = zoom > 1 ? InterpolationMode.NearestNeighbor : InterpolationMode.HighQualityBicubic;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
+            e.Graphics.DrawImage(thumbnail, area);
+        };
+        sample.Disposed += (_, _) => { wanted = null; thumbnail?.Dispose(); };
         detailPage.Controls.Add(review);
         var tabs = new TableLayoutPanel { Dock = DockStyle.Top, Height = 49, ColumnCount = 2, RowCount = 1 };
         tabs.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
@@ -382,9 +485,9 @@ internal sealed class CiRPer : Form
         preview.Controls.Add(inspect);
         preview.Controls.Add(picture);
         preview.Controls.Add(info);
-        split.Panel2.Controls.AddRange(new Control[] { detailPage, zip, preview, tabs });
-        layout.Controls.Add(split, 0, 3);
-        layout.Controls.Add(status, 0, 4);
+        split.Panel2.Controls.AddRange(new Control[] { detailPage, zip, preview, tabs, options });
+        layout.Controls.Add(split, 0, 2);
+        layout.Controls.Add(status, 0, 3);
         Controls.Add(layout);
 
         detailTab.Click += (_, _) => View(details);
@@ -393,10 +496,10 @@ internal sealed class CiRPer : Form
         file.Click += (_, _) =>
         {
             if (package == null || busy || preview.Visible) return;
+            View(preview);
             picture.Image = package.Thumbnail();
             info.Text = $"{Clean(package.FileName)}\n{Clean(package.Main)} · CRP v{package.Version} · {package.Records.Count} records" +
                 (picture.Image == null ? "\nNo verified preview available" : "");
-            View(preview);
         };
         picture.Disposed += (_, _) => picture.Image?.Dispose();
         inspect.Click += (_, _) => { View(details); grid.Focus(); };
@@ -409,6 +512,18 @@ internal sealed class CiRPer : Form
         FormClosing += (_, e) => { if (busy && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
         filter.SelectedIndexChanged += (_, _) => ShowRows();
         search.TextChanged += (_, _) => ShowRows();
+        expand.Click += (_, _) =>
+        {
+            if (busy || package == null || expandable.Count == 0) return;
+            var anchor = CurrentRow;
+            if (expandable.IsSubsetOf(expanded))
+            {
+                expanded.ExceptWith(expandable);
+                if (anchor?.Index is int id && expandable.Contains(id)) anchor = package.Records[id];
+            }
+            else expanded.UnionWith(expandable);
+            ShowRows(anchor);
+        };
         void SelectMatches(bool models)
         {
             if (busy || package == null) return;
@@ -427,7 +542,7 @@ internal sealed class CiRPer : Form
                 choices.Show(all, 0, all.Height);
             else SelectMatches(false);
         };
-        none.Click += (_, _) => { ClearSelection(); RebuildSelection(); };
+        none.Click += (_, _) => { ClearSelection(); RebuildSelection(); ShowImage(picked = null); };
         ResumeLayout(true);
         FitColumns();
         UpdateCount();
@@ -443,6 +558,48 @@ internal sealed class CiRPer : Form
         zipTab.ForeColor = page == zip ? ZipAccent : ZipMuted;
         if (page == zip) ShowPlan();
         if (page != preview) { picture.Image?.Dispose(); picture.Image = null; }
+        ShowImage(page == details ? picked : null);
+    }
+
+    private Resource CurrentRow => grid.CurrentCell?.RowIndex is int i && i >= 0 && i < shown.Count ? shown[i] : null;
+
+    // One decoder in flight. Moving through the grid replaces the pending request.
+    private async void ShowImage(Resource row)
+    {
+        var image = row?.Layer == "record" && row.Type == 3 ? package?.TextureImage(row) : row;
+        if (image?.Layer != "file" || image.Kind is not ("DDS" or "PNG" or "JPEG") ||
+            package?.ImageSuffix(image) == null) image = null;
+        if (wanted == image) return;
+        wanted = image;
+        sample.Visible = false;
+        thumbnail?.Dispose();
+        thumbnail = null;
+        if (decoding || image == null) return;
+        decoding = true;
+        try
+        {
+            while (wanted != null)
+            {
+                var request = wanted;
+                var source = package;
+                Bitmap result = null;
+                try { result = await Task.Run(() => source.PreviewImage(request)); }
+                catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException or
+                    System.IO.IOException or System.IO.InvalidDataException or NotSupportedException or
+                    ExternalException or OverflowException or OutOfMemoryException) { }
+                if (IsDisposed || Disposing || source != package || request != wanted)
+                {
+                    result?.Dispose();
+                    if (IsDisposed || Disposing) return;
+                    continue;
+                }
+                thumbnail = result;
+                sample.Visible = thumbnail != null;
+                if (thumbnail == null) Message("Preview unavailable for this format, size or image data.");
+                break;
+            }
+        }
+        finally { decoding = false; }
     }
 
     private void BuildGrid()
@@ -514,7 +671,20 @@ internal sealed class CiRPer : Form
                 ControlPaint.DrawBorder(e.Graphics, box, Primary, ButtonBorderStyle.Solid);
             e.Handled = true;
         };
-        grid.CurrentCellChanged += (_, _) => Describe();
+        void Pick()
+        {
+            if (listing || busy || package == null) return;
+            picked = grid.CurrentCell?.Selected == true ? CurrentRow : null;
+            ShowImage(details.Visible ? picked : null);
+        }
+        grid.CurrentCellChanged += (_, _) => { if (!listing) { Describe(); Pick(); } };
+        grid.CellClick += (_, e) => { if (e.RowIndex >= 0) Pick(); };
+        grid.SelectionChanged += (_, _) =>
+        {
+            if (listing || busy) return;
+            if (grid.SelectedRows.Count == 0) ShowImage(picked = null);
+            else if (grid.Focused) Pick();
+        };
         grid.CellMouseClick += (_, e) =>
         {
             if (busy || e.Button != MouseButtons.Left || e.RowIndex < 0 || e.RowIndex >= shown.Count) return;
@@ -565,6 +735,7 @@ internal sealed class CiRPer : Form
 
     private string TableType(Resource r) => r.Layer switch
     {
+        "object" when r.Kind == "COMPONENT" && r.Info.ContainsKey("aiAssembly") => "External AI (declared)",
         "record" when r.Value("partialObject") is string identity => identity,
         "record" when r.Kind == "ColossalFramework.Importers.Image" => "Image (serialized)",
         "record" when r.Kind is "Mesh" or "Material" or "Texture2D" => LabelOf(r) + " (serialized)",
@@ -585,7 +756,8 @@ internal sealed class CiRPer : Form
     {
         tools.Enabled = package != null && !busy;
         open.Enabled = grid.Enabled = start.Enabled = !busy;
-        file.Enabled = obj.Enabled = json.Enabled = package != null && !busy;
+        file.Enabled = obj.Enabled = json.Enabled = maps.Enabled = package != null && !busy;
+        constant.Enabled = maps.Enabled && maps.Checked;
         contents.Enabled = !busy;
         export.Enabled = selected.Count > 0 && !busy;
         int hidden = selected.Count == 0 ? 0 : selected.Count - shown.Count(selected.Contains);
@@ -615,7 +787,8 @@ internal sealed class CiRPer : Form
     private void Replan()
     {
         if (package == null) return;
-        plan = new Package.ZipPlan(package, selected, manual, excluded, obj.Checked, json.Checked);
+        plan = new Package.ZipPlan(package, selected, manual, excluded, obj.Checked, json.Checked,
+            maps.Checked, !constant.Checked);
         zipTab.Text = $"ZIP Contents   ({plan.Count:N0})";
         ShowPlan();
     }
@@ -742,7 +915,7 @@ internal sealed class CiRPer : Form
             planned.Invalidate();
             string originals = plan?.Originals.Length == 1 ? "1 original" : $"{plan?.Originals.Length:N0} originals";
             totals.Text = plan == null || plan.Count == 0 ? "No resources selected" :
-                $"{originals}    ·    {plan.Derived.Count:N0} derived    ·    " +
+                $"{originals}    ·    {plan.DerivedCount:N0} derived    ·    " +
                 (plan.Guide == null ? "1 support file" : "2 support files");
             if (plan == null) return;
             void Add(string name, string kind, string note = null, Resource omitted = null) =>
@@ -753,14 +926,20 @@ internal sealed class CiRPer : Form
                 foreach (var row in plan.Originals)
                 {
                     string path = plan.Paths[row];
-                    string kind = row.Type == 4 ? "Mesh" : row.Type == 2 ? "Material" : LabelOf(row);
+                    string kind = row.Type == 4 ? "Mesh" : row.Type == 2 ? "Material" :
+                        row.Layer == "file" && row.Kind is ("DDS" or "PNG" or "JPEG") && package.ImageSuffix(row) == null
+                            ? "BIN only" : LabelOf(row);
                     Add(System.IO.Path.GetFileName(path), kind, path + (plan.Manual.Contains(row) ? " · Selected" : " · Linked"));
                 }
-                if (plan.Derived.Count != 0)
-                    Add("derived/", plan.Derived.Count == 1 ? "1 file" : $"{plan.Derived.Count:N0} files");
+                if (plan.DerivedCount != 0)
+                    Add("derived/", plan.DerivedCount == 1 ? "1 file" : $"{plan.DerivedCount:N0} files");
                 foreach (var item in plan.Derived)
                     Add(System.IO.Path.GetFileName(item.Name), item.Row.Type == 4 ? "OBJ" : "JSON",
                         item.Name + " · Planned if supported");
+                foreach (var map in plan.Maps)
+                    Add(System.IO.Path.GetFileName(map.Name), "Generated PNG", map.Name + " · " + map.Property +
+                        (map.Channel == 'n' ? " · " + plan.Blue : ""));
+                foreach (string note in plan.MapNotes) Add(note, "Map note", note);
                 Add(Package.ZipPlan.ManifestName, "Generated");
                 if (plan.Guide != null) Add(plan.Guide, "Generated");
             }
@@ -812,11 +991,13 @@ internal sealed class CiRPer : Form
             _ => true
         };
         int top = anchor == null ? -1 : grid.FirstDisplayedScrollingRowIndex;
-        grid.RowCount = 0;
+        var first = top >= 0 && top < shown.Count ? shown[top] : null;
+        if (anchor == null || picked != anchor) ShowImage(picked = null);
         matches = package.Rows.Where(r => Include(r) && (query.Length == 0 || Match(package.DisplayName(r)) ||
             Match(package.UsedBy(r)) || package.RelationshipDetails(r, false).Any(Match) || Match(r.Name) || Match(r.Kind) ||
             Match(TableType(r)) || Match(r.Sha256) || Match(r.PE?.Mvid) || Match(r.PE?.ModuleName) ||
             Match(r.Value("stored")) || Match(r.Value("context")) || Match(r.Value("path")) ||
+            Match(r.Value("aiAssembly")) || Match(r.Value("aiVersion")) ||
             Match(r.Value("key")) || (r.Value("roadBuilderNames") == "True" && Match("Road Builder")))).ToList();
         // Keep direct search hits and safety filters flat, even when their parent is absent.
         shown = matches;
@@ -833,13 +1014,26 @@ internal sealed class CiRPer : Form
                 return !expanded.Contains(parent.Value);
             });
         }
-        grid.RowCount = shown.Count;
-        FitColumns();
-        if (shown.Count > 0)
+        expand.Enabled = expandable.Count != 0;
+        expand.Text = expandable.Count != 0 && expandable.IsSubsetOf(expanded) ? "Collapse All" : "Expand All";
+        listing = true;
+        try
         {
-            grid.CurrentCell = grid[1, anchor == null ? 0 : Math.Max(0, shown.IndexOf(anchor))];
-            if (top >= 0 && top < shown.Count) grid.FirstDisplayedScrollingRowIndex = top;
+            grid.RowCount = 0;
+            grid.RowCount = shown.Count;
+            FitColumns();
+            if (shown.Count > 0)
+            {
+                grid.CurrentCell = grid[1, anchor == null ? 0 : Math.Max(0, shown.IndexOf(anchor))];
+                if (first != null)
+                {
+                    top = shown.IndexOf(first);
+                    if (top < 0 && RecordOf(first) is Resource parentRow) top = shown.IndexOf(parentRow);
+                    if (top >= 0) grid.FirstDisplayedScrollingRowIndex = top;
+                }
+            }
         }
+        finally { listing = false; }
         Describe();
         UpdateCount();
     }
@@ -871,7 +1065,7 @@ internal sealed class CiRPer : Form
 
     private Color AssessmentColor(Resource r) => HasRedIssue(r) ? Warning : NeedsAttention(r) ? Attention :
         r.Info.ContainsKey("assessment") || r.Value("classification") == "Unresolved content" ||
-        r.Info.ContainsKey("content") ? Primary : Normal;
+        r.Info.ContainsKey("content") || r.Info.ContainsKey("aiAssembly") ? Primary : Normal;
 
     private void Describe()
     {
@@ -915,6 +1109,7 @@ internal sealed class CiRPer : Form
             "Contains PE" => "Contains executable code",
             "Asset metadata" => "Asset metadata",
             _ when r.Value("content") != null => "Unidentified content",
+            _ when r.Info.ContainsKey("aiAssembly") => "External AI component",
             _ => "Standard resource"
         };
         string explanation = category switch
@@ -931,6 +1126,7 @@ internal sealed class CiRPer : Form
             "Uninspected content" => "Inspection was incomplete. Some content may remain unidentified.",
             "Contains PE" => "This resource contains executable data. Use PE / .NET to inspect each file.",
             "Asset metadata" => "Asset metadata was identified. This does not rule out scripts or other code.",
+            _ when r.Info.ContainsKey("aiAssembly") => "The GameObject declares this component. Its fields were read from the CRP.",
             _ => r.Value("content") ?? (r.Layer == "file" ? "This file is stored inside a larger block. Export it separately to keep just its bytes." :
                 r.Kind == "Texture2D" ? "This BIN includes the full texture record and its settings." :
                 r.Kind == "Mesh" ? "This record stores model geometry, including vertices and triangles." :
@@ -1008,12 +1204,13 @@ internal sealed class CiRPer : Form
         Put("\n", Primary, gap);
         text.Append(Clean(explanation)).Append('\n');
         Line("Error", r.Error, true);
-        Line("Warning", r.Warning ?? (partial != null && r != record && r.Layer == "object" && r.Kind == "UNRESOLVED"
-            ? null : r.Value("warning")), true);
+        string resourceWarning = r.Warning ?? (partial != null && r != record && r.Layer == "object" && r.Kind == "UNRESOLVED"
+            ? null : r.Value("warning"));
+        Line("Warning", resourceWarning, true);
         if (record != null && record != r)
         {
             Line("Record error", record.Error, true);
-            if (partial == null) Line("Record warning", record.Warning, true);
+            if (partial == null && record.Warning != resourceWarning) Line("Record warning", record.Warning, true);
             Line("Record link", record.Value("linkIssue"), true);
         }
         Line("Link issue", r.Value("linkIssue"), true);
@@ -1109,6 +1306,12 @@ internal sealed class CiRPer : Form
         Line("PE candidate at", r.Value("partialPE"), true);
 
         Section("Identification");
+        if (r.Value("aiAssembly") is string aiAssembly)
+        {
+            Line("Component type", r.Name);
+            Line("Declared assembly", aiAssembly);
+            Line("Declared version", r.Value("aiVersion"));
+        }
         Line("Module", pe?.ModuleName);
         Line("Version", pe?.Version);
         Line("SHA-256", r.Sha256, face: small);
@@ -1135,7 +1338,7 @@ internal sealed class CiRPer : Form
                 foreach (var reference in references) Line("Reference", string.Join(" · ", reference));
             }
             else if (pair.Key is not ("assessment" or "warning" or "review" or "linkIssue" or "scan" or "partialPE" or
-                "partialObject" or "unsupportedField" or "assetAddress") && !(description && pair.Key == "target") &&
+                "aiAssembly" or "aiVersion" or "partialObject" or "unsupportedField" or "assetAddress") && !(description && pair.Key == "target") &&
                 !(pair.Key == "keys" && r.Value("dictionary") != null))
                 Line(pair.Key, pair.Value ?? "—");
 
@@ -1183,6 +1386,7 @@ internal sealed class CiRPer : Form
                 Message("Could not open CRP. " + e.Message, true);
                 return;
             }
+            ShowImage(picked = null);
             grid.RowCount = 0;
             package = null;
             matches.Clear();
@@ -1195,7 +1399,8 @@ internal sealed class CiRPer : Form
             View(details);
             start.Visible = false;
             tools.Visible = true;
-            obj.Checked = json.Checked = false;
+            obj.Checked = json.Checked = maps.Checked = false;
+            constant.Checked = true;
             search.Clear();
             filter.SelectedItem = "All";
             package = next;

@@ -65,12 +65,19 @@ internal sealed partial class Package
         internal readonly HashSet<Resource> Manual;
         internal readonly Dictionary<Resource, string> Paths = new();
         internal readonly List<(Resource Row, string Name, string Role)> Derived = new();
+        internal readonly List<(Resource Image, string Name, string Set, string Role, string Property, char Channel)> Maps = new();
+        internal readonly List<(Resource Mesh, Resource Material, string Role, string Set, string Target)> MapUses = new();
+        internal readonly List<string> MapNotes = new();
+        internal readonly (object Record, int? Detail, int? Lod)[] Pairs;
+        internal readonly bool CalculateZ;
+        internal string Blue => CalculateZ ? "Calculate Z from X and Y" : "Use constant 255";
+        internal int DerivedCount => Derived.Count + Maps.Count;
         internal const string ManifestName = "manifest.json";
         internal readonly string Guide;
-        internal int Count => Originals.Length == 0 ? 0 : Originals.Length + Derived.Count + (Guide == null ? 1 : 2);
+        internal int Count => Originals.Length == 0 ? 0 : Originals.Length + DerivedCount + (Guide == null ? 1 : 2);
 
         internal ZipPlan(Package package, HashSet<Resource> selected, HashSet<Resource> manual,
-            HashSet<Resource> excluded, bool obj, bool json)
+            HashSet<Resource> excluded, bool obj, bool json, bool maps, bool calculateZ)
         {
             Manual = new HashSet<Resource>(manual);
             Originals = new Resource[selected.Count];
@@ -108,6 +115,16 @@ internal sealed partial class Package
                 string suffix = role == "unspecified" ? "" : "_" + role;
                 Derived.Add((row, "derived/" + stem + suffix + (row.Type == 4 ? ".obj" : ".json"), role));
             }
+            if (!maps) return;
+            CalculateZ = calculateZ;
+            if (Originals.Any(r => r.Type == 2))
+            {
+                if (Guide != null) Pairs = package.ModelPairs(Paths).ToArray();
+                Guide = "README.txt";
+                package.PlanMaps(this);
+            }
+            else if (Originals.Any(r => r.Kind == "DDS"))
+                MapNotes.Add("Select a material to identify the DDS channels.");
         }
     }
 
@@ -218,6 +235,21 @@ internal sealed partial class Package
                 (!relationships.TryGetValue(item.Row, out var uses) ||
                  !uses.Any(b => b.Mesh != null && paths.ContainsKey(b.Mesh))))
                 writer.WriteLine($"Other material #{item.Row.Index} | JSON {item.Result}");
+        if (plan.Maps.Count != 0)
+        {
+            writer.WriteLine();
+            writer.WriteLine("Texture sets · Copy shared PNGs for each model. Replace the set prefix with the target below.");
+            writer.WriteLine("Match the FBX stem, keeping _lod before the map suffix. Check sourceModelPairs before pairing.");
+            writer.WriteLine("For variants sharing a partner, copy that partner under each matched stem, including any -t ID.");
+            writer.WriteLine("An unspecified role or material alone requires manual naming. No geometry is implied.");
+            writer.WriteLine("Check the predicted vertical flip and LOD padding. Masks may be constant. Recompression is lossy.");
+            writer.WriteLine("Normal B: " + plan.Blue + ". The original Z is unknown. Keep all source files untrusted.");
+            foreach (var u in plan.MapUses)
+                writer.WriteLine($"Mesh {u.Mesh?.Index.ToString() ?? "(none)"} | {u.Role} | Material #{u.Material.Index} | " +
+                    $"Set {u.Set} -> {u.Target}_*.png");
+            foreach (var c in conversions.Where(c => c.Row.Kind == "DDS")) writer.WriteLine(c.Result);
+        }
+        foreach (string note in plan.MapNotes) writer.WriteLine(note);
     }
 
     private void Manifest(ZipArchive zip, ZipPlan plan, List<object> derived, int skipped)
@@ -274,10 +306,10 @@ internal sealed partial class Package
         writer.Write("],\n\"sourceModelPairs\":[");
         comma = false;
         if (chosen.Any(r => r.Type == 4))
-            foreach (var pair in ModelPairs(paths))
+            foreach (var pair in plan.Pairs ?? ModelPairs(paths))
             {
                 if (comma) writer.Write(',');
-                writer.Write(json.Serialize(pair));
+                writer.Write(json.Serialize(pair.Record));
                 comma = true;
             }
         // One assignment per source property, even without an exportable image.
@@ -308,6 +340,24 @@ internal sealed partial class Package
                     property = link.Property, texture = image.Index, output = paths[image] }));
                 comma = true;
             }
+        if (plan.MapUses.Count != 0 || plan.MapNotes.Count != 0)
+        {
+            writer.Write("],\n\"mapUses\":[");
+            comma = false;
+            foreach (var u in plan.MapUses)
+            {
+                if (comma) writer.Write(',');
+                writer.Write(json.Serialize(new { mesh = u.Mesh?.Index, material = u.Material.Index,
+                    u.Role, u.Set, u.Target }));
+                comma = true;
+            }
+            writer.Write("],\n\"mapNotes\":[");
+            for (int i = 0; i < plan.MapNotes.Count; i++)
+            {
+                if (i != 0) writer.Write(',');
+                writer.Write(json.Serialize(plan.MapNotes[i]));
+            }
+        }
         if (derived.Count != 0)
         {
             writer.Write("],\n\"derived\":[");
@@ -360,13 +410,21 @@ internal sealed partial class Package
                 }
                 var derived = new List<object>();
                 var conversions = new List<(Resource Row, string Result)>();
-                if (plan.Derived.Count != 0)
+                if (plan.DerivedCount != 0)
                 {
                     int remaining = MaxBytes;
+                    const string limit = "The 256 MiB budget for derived files would be exceeded.";
+                    void Write(string name, byte[] bytes, int length)
+                    {
+                        remaining -= length;
+                        var entry = zip.CreateEntry(name, CompressionLevel.Fastest);
+                        using var stream = entry.Open();
+                        stream.Write(bytes, 0, length);
+                        generated++;
+                    }
                     foreach (var (row, outputName, role) in plan.Derived)
                     {
                         string original = paths[row];
-                        const string limit = "The 256 MiB budget for derived files would be exceeded.";
                         string extension = null, reason = limit;
                         object geometry = null;
                         var bytes = remaining == 0 ? null : Reconstruct(row, out extension, out reason, out geometry);
@@ -378,16 +436,82 @@ internal sealed partial class Package
                             derived.Add(new { original, row.Index, sourceSha256 = row.Sha256, planned = outputName, skipped = reason });
                             continue;
                         }
-                        remaining -= bytes.Length;
-                        var entry = zip.CreateEntry(outputName, CompressionLevel.Fastest);
-                        using (var stream = entry.Open()) stream.Write(bytes, 0, bytes.Length);
+                        Write(outputName, bytes, bytes.Length);
                         conversions.Add((row, outputName));
-                        generated++;
                         derived.Add(new { original, row.Index, row.Offset, row.Size, sourceSha256 = row.Sha256,
                             output = outputName, length = bytes.Length, sha256 = Hex(hash.ComputeHash(bytes)), role, geometry,
                             operation = extension == ".obj"
                                 ? "Static OBJ: local (x,y,-z), optional normals (x,y,-z), triangles (a,c,b), one-based indices, optional UV unchanged, groups by submesh. No colors, tangents or materials."
                                 : "Material JSON: ordered shader properties and texture checksums. No submesh assignment." });
+                    }
+
+                    using var png = plan.Maps.Count == 0 || remaining == 0 ? null : new PngBuffer();
+                    int initial = png == null ? 0 : Math.Max(16 * 1024, 4 * plan.Maps.Max(m => MapPixels(
+                        BitConverter.ToInt32(data, m.Image.Offset + 16), BitConverter.ToInt32(data, m.Image.Offset + 12))));
+                    foreach (var sourceMaps in plan.Maps.GroupBy(m => (m.Image.Sha256, m.Image.Size)))
+                    {
+                        var image = sourceMaps.First().Image;
+                        int width = BitConverter.ToInt32(data, image.Offset + 16);
+                        int height = BitConverter.ToInt32(data, image.Offset + 12);
+                        byte[] bgr = null, alpha = null;
+                        string failure = null;
+                        if (remaining > 0)
+                        {
+                            try
+                            {
+                                bool readAlpha = sourceMaps.Any(m => m.Property == "_XYCAMap" && m.Channel == 'a');
+                                bgr = DecodeMip(image, width, height, readAlpha, out alpha);
+                            }
+                            catch (InvalidDataException e) { failure = e.Message; }
+                            catch (OutOfMemoryException) { failure = "Not enough memory for DDS pixels."; }
+                        }
+                        foreach (var channel in sourceMaps.GroupBy(m => (m.Channel,
+                            TreeMask: m.Property == "_XYCAMap" && (m.Channel is 'a' or 'c'))))
+                        {
+                            var (c, treeMask) = channel.Key;
+                            string operation = c switch
+                            {
+                                'd' => "RGB", 'n' => "RG + generated B", 's' => "255-B",
+                                'a' when treeMask => "255-A", 'c' when treeMask => "255-B",
+                                'a' => "255-R", 'c' or 'p' => "255-G", _ => "B"
+                            };
+                            int length = 0;
+                            string reason = failure, digest = null;
+                            if (bgr != null && remaining > 0)
+                            {
+                                try
+                                {
+                                    if (png.Capacity == 0) png.Capacity = initial;
+                                    length = EncodeMap(bgr, alpha, width, height, c, treeMask, plan.CalculateZ, png);
+                                }
+                                catch (InvalidDataException e) { reason = e.Message; }
+                                catch (NotSupportedException) { reason = "PNG exceeds the 64 MiB buffer."; }
+                                catch (OutOfMemoryException) { reason = "Not enough memory for PNG."; }
+                                catch (Exception e) when (e is ArgumentException or InvalidOperationException or
+                                    IOException or System.Runtime.InteropServices.ExternalException)
+                                { reason = "PNG encoding failed within the 64 MiB buffer."; }
+                            }
+                            foreach (var map in channel)
+                            {
+                                if (remaining == 0 || length > remaining) reason = limit;
+                                if (reason == null)
+                                {
+                                    var buffer = png.GetBuffer();
+                                    digest ??= Hex(hash.ComputeHash(buffer, 0, length));
+                                    Write(map.Name, buffer, length);
+                                }
+                                else skipped++;
+                                conversions.Add((map.Image, map.Name + (reason == null ? "" : " skipped. " + reason)));
+                                derived.Add(new { map.Set, map.Role, map.Property, channel = "_" + c, operation,
+                                    original = paths[map.Image], map.Image.Index, sourceSha256 = map.Image.Sha256,
+                                    format = imageFormats[map.Image], width, height, mip = 0,
+                                    orientation = "Predicted: yPNG = H-1-yDDS. Verified on Road Builder reference samples only.",
+                                    fidelity = c == 'n' ? "Partial" : "Reconstructed", blue = c == 'n' ? plan.Blue : null,
+                                    planned = map.Name, output = reason == null ? map.Name : null,
+                                    length = reason == null ? length : (int?)null,
+                                    sha256 = reason == null ? digest : null, skipped = reason });
+                            }
+                        }
                     }
                 }
                 if (plan.Guide != null) Readme(zip, plan, conversions);
