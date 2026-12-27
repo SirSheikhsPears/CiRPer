@@ -25,7 +25,7 @@ internal sealed partial class Workshop
                 string.IsNullOrEmpty(go.Value("name")) || parts.Count() != 1 || parts.First().Info.ContainsKey("assetLinksPartial"))
             {
                 file.Review($"Vehicle #{meta.Index}: incomplete prefab or effect references.");
-                Incomplete = true;
+                contentIncomplete = true;
                 continue;
             }
             parts.First().Info.TryGetValue("assetLinks", out var links);
@@ -130,7 +130,7 @@ internal sealed partial class Workshop
         catch (XmlException ex)
         {
             file.Review("XML unresolved: " + ex.Message);
-            Incomplete = true;
+            contentIncomplete = true;
         }
     }
 
@@ -289,7 +289,7 @@ internal sealed partial class Workshop
                         else if (key.StartsWith("Vehicle Effect Multi", StringComparison.Ordinal))
                         {
                             file.Review("Nested multi-effect not resolved.");
-                            Incomplete = true;
+                            contentIncomplete = true;
                         }
                         else Sound(direct, "declared", true);
                         if (fallback is not ("" or "None" or "Remove")) Sound(fallback, "conditional fallback");

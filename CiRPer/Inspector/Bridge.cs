@@ -250,9 +250,10 @@ internal sealed partial class Workshop
         return bytes;
     }
 
-    internal void Animation(Item file, byte[] input)
+    internal void Animation(Item file, byte[] input, ref bool scanned)
     {
-        if (input.Length < 8 || Encoding.ASCII.GetString(input, 0, 8) != "UnityFS\0") return;
+        scanned = input.Length < 8 || Encoding.ASCII.GetString(input, 0, 8) != "UnityFS\0";
+        if (scanned) return;
         file.Kind = "UnityFS";
         var h = new Reader(input, 8, input.Length - 8);
         static void Require(bool ok, string why)
@@ -293,6 +294,7 @@ internal sealed partial class Workshop
         file.Note($"{cab} · index {codecs[flags & 3]} {packed} → {unpacked} B · {codecs[mode & 3]} {compressed} → {size} B");
         var data = UnityBlock(h, size, mode & 3);
         ScanCode(file, data, "UnityFS logical data");
+        scanned = true;
 
         var header = new Reader(data, 0, size);
         int metadata = Big(header);

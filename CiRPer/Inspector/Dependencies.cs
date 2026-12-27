@@ -21,6 +21,7 @@ internal sealed partial class Workshop
 
         internal void Missing(string reason)
         {
+            File.Owner.contentIncomplete = true;
             Gap ??= reason;
             File.Review(Label + " · " + reason);
         }
@@ -47,6 +48,7 @@ internal sealed partial class Workshop
                 if (row.Kind != "COMPONENT")
                 {
                     file.Review($"#{id} · Unresolved external AI declaration for {name}.");
+                    codeGap ??= "Unresolved external AI declaration. A consumer may be missing.";
                     continue;
                 }
                 type = row.Name;
@@ -57,7 +59,7 @@ internal sealed partial class Workshop
             else continue;
             if (declarations.Count >= 4096 || key.Length > 1024 || type?.Length > 512)
             {
-                Incomplete = true;
+                codeGap ??= "Asset code declaration limit.";
                 file.Review("Asset code declaration limit.");
                 return;
             }
@@ -88,6 +90,8 @@ internal sealed partial class Workshop
         }
         file.Note($"{code.Identity ?? pe.Name} · Module {pe.ModuleName} · MVID {pe.Mvid}");
         if (code.GraphIssue != null) node.Missing(code.GraphIssue);
+        if (code.ImportIssue != null) node.Missing(code.ImportIssue);
+        if (code.HintIssue != null) node.Missing(code.HintIssue);
         if (code.GameApi != null)
         {
             file.Note("Declared CS1 API use · " + code.GameApi);
@@ -214,11 +218,58 @@ internal sealed partial class Workshop
             }
         }
 
+        ILookup<string, CodeNode> native = null;
+        bool missingImports = false;
         var queue = new Queue<CodeNode>(codeNodes.Where(n => n.Linked));
         int work = 262144;
         while (queue.Count != 0)
         {
             var source = queue.Dequeue();
+            if (source.PE.Code is CodeInspection code)
+            {
+                if (code.ImportIssue != null) missingImports = true;
+                if (code.Imports != null)
+                {
+                    native ??= codeNodes.Where(n => n is { Layer: "file", Offset: 0, PE.Kind: "NATIVE_PE", PE.Dll: true })
+                        .ToLookup(n => Path.GetFileName(n.File.Name), StringComparer.OrdinalIgnoreCase);
+                    foreach (var pair in code.Imports)
+                    {
+                        if (--work < 0) throw new InvalidDataException("Native import work limit.");
+                        var import = pair.Value;
+                        string module = import.Module;
+                        var matches = native[module];
+                        if (module.IndexOf('.') < 0)
+                            matches = matches.Concat(native[module + ".dll"]);
+                        string symbol = import.Name == null ? "(path or symbol withheld)" : $"{module}!{import.Name}";
+                        string evidence = $"MethodDef 0x06{pair.Key:X6} · P/Invoke {symbol}{import.Site}";
+                        if (!matches.Any())
+                        {
+                            source.File.Note($"{source.Label} · {evidence} · No matching native DLL in the inspected entries.");
+                            continue;
+                        }
+                        bool ambiguous = matches.Skip(1).Any();
+                        foreach (var target in matches)
+                        {
+                            if (--work < 0) throw new InvalidDataException("Native candidate work limit.");
+                            bool mismatch = false;
+                            string issue = ambiguous ? "Multiple local native DLL candidates." :
+                                incompleteIndex ? "Incomplete local DLL index." :
+                                import.Name == null ? "Import path, ordinal or unsupported name unresolved." :
+                                target.PE.MatchExport(source.PE, import.Name, import.Exact, out mismatch);
+                            if (issue == null)
+                                source.Edge(target, evidence + " · Exact named export in executable section.");
+                            else
+                            {
+                                source.File.Note($"{source.Label} · {evidence} → {target.Label} · {issue}");
+                                string reason = $"{source.Label} · {evidence} · {issue}";
+                                if (mismatch) target.File.Note(reason);
+                                else target.Missing(reason);
+                            }
+                        }
+                    }
+                    code.Imports = null;
+                }
+            }
             foreach (var n in source.Targets)
             {
                 bool changed = !n.Linked;
@@ -234,13 +285,15 @@ internal sealed partial class Workshop
                 if (changed) queue.Enqueue(n);
             }
         }
-        bool incomplete = Incomplete || codeNodes.Any(n => n.PE.Kind != "NATIVE_PE" && n.PE.Code == null ||
-            n.PE.Code?.GraphIssue != null);
+        if (codeNodes.Any(n => n.PE.Kind != "NATIVE_PE" && n.PE.Code == null || n.PE.Code?.GraphIssue != null))
+            codeGap ??= "Incomplete dependency tables. A consumer may be missing.";
         foreach (var n in codeNodes)
         {
             if (n.Linked || n.Gap != null) continue;
             if (n.PE.Kind != "DOTNET" && n is not { Offset: 0, Layer: "file", PE.Kind: "NATIVE_PE" }) continue;
-            if (incomplete) n.Missing("Incomplete local input or dependency tables. A consumer may be missing.");
+            if (codeGap != null) n.Missing(codeGap);
+            else if (missingImports && n.PE.Kind == "NATIVE_PE" && n.PE.Dll)
+                n.Missing("A linked consumer has incomplete P/Invoke declarations.");
             else
             {
                 n.Risk = "No CS1, mod or asset link established in the inspected local declarations. Execution unknown.";

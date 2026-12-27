@@ -19,11 +19,38 @@ internal sealed class PeImage
     public string Mvid { get; private set; }
     public string[] References { get; private set; } = Array.Empty<string>();
     internal CodeInspection Code { get; private set; }
+    private long CorFlags;
+    private Dictionary<string, string> Exports;
     public string Warning { get; private set; }
+
+    internal string MatchExport(PeImage consumer, string name, bool exact, out bool mismatch)
+    {
+        mismatch = false;
+        if ((Machine, Format) is not ((0x14c, "PE32") or (0x8664, "PE32+")) ||
+            (consumer.Machine, consumer.Format) is not ((0x14c, "PE32") or (0x8664, "PE32+")) ||
+            (consumer.CorFlags & 0x20000) != 0 || consumer.Machine == 0x8664 && (consumer.CorFlags & 2) != 0)
+            return "Unsupported architecture or 32-bit preference.";
+        bool anyCpu = consumer.Machine == 0x14c && (consumer.CorFlags & 3) == 1;
+        if (!anyCpu && consumer.Machine != Machine)
+        {
+            mismatch = true;
+            return "Incompatible machine types.";
+        }
+        if (Exports == null) return "Invalid, unsupported or over-limit export table.";
+        if (!Exports.TryGetValue(name, out string issue))
+        {
+            if (!exact && (Exports.ContainsKey(name + "A") || Exports.ContainsKey(name + "W")))
+                return "Only a possible charset variant. Exact export missing.";
+            mismatch = true;
+            return "Named export missing.";
+        }
+        if (issue == null && anyCpu && Machine == 0x14c) return "AnyCPU consumer needs a 32-bit host for this DLL.";
+        return issue;
+    }
 
     // Offsets below are relative to the candidate. Keep arithmetic in Int64
     // until the range has been checked against the enclosing CRP block.
-    public static PeImage Parse(byte[] bytes, int start, int stop, string library, out bool signature)
+    public static PeImage Parse(byte[] bytes, int start, int stop, string library, out bool signature, bool readExports = false)
     {
         signature = false;
         if (start < 0 || stop > bytes.Length || stop < start || stop - start < 64 ||
@@ -53,19 +80,20 @@ internal sealed class PeImage
             headers < table + count * 40 || headers > available || headers > imageSize) return null;
 
         long size = headers, virtualEnd = headers;
-        var sections = new List<(long Va, long Offset, long Length)>(count);
+        var sections = new List<(long Va, long Offset, long Length, long Backed, bool Executable)>(count);
         for (int i = 0; i < count; i++)
         {
             long row = table + 40 * i;
             long va = U32(row + 12), length = U32(row + 16), offset = U32(row + 20);
             if (va < virtualEnd || va % alignment != 0) return null;
-            virtualEnd = va + Math.Max(length, U32(row + 8));
+            long virtualSize = U32(row + 8);
+            virtualEnd = va + Math.Max(length, virtualSize);
             if (virtualEnd > imageSize) return null;
             if (length == 0) continue;
             if (offset < headers || offset % fileAlign != 0 || offset + length > available) return null;
             foreach (var s in sections)
                 if (s.Offset < offset + length && offset < s.Offset + s.Length) return null;
-            sections.Add((va, offset, length));
+            sections.Add((va, offset, length, Math.Min(length, virtualSize), readExports && (U32(row + 36) & 0x20000000) != 0));
             size = Math.Max(size, offset + length);
         }
         if (sections.Count == 0) return null;
@@ -93,8 +121,8 @@ internal sealed class PeImage
             Format = magic == 0x10b ? "PE32" : "PE32+", Dll = (flags & 0x2000) != 0
         };
         long cli = directories + 14 * 8;
-        if (dirCount <= 14 || (U32(cli) == 0 && U32(cli + 4) == 0)) return image;
-        image.Kind = "PE_CLI";
+        if (dirCount > 14 && (U32(cli) != 0 || U32(cli + 4) != 0)) image.Kind = "PE_CLI";
+        else if (!readExports || !image.Dll) return image;
 
         static void Check(bool valid)
         {
@@ -103,7 +131,7 @@ internal sealed class PeImage
         long Map(long rva, long length)
         {
             foreach (var s in sections)
-                if (s.Va <= rva && rva + length <= s.Va + s.Length)
+                if (s.Va <= rva && rva + length <= s.Va + (image.Kind == "NATIVE_PE" ? s.Backed : s.Length))
                     return s.Offset + rva - s.Va;
             throw new InvalidDataException();
         }
@@ -118,6 +146,41 @@ internal sealed class PeImage
 
         try
         {
+            if (image.Kind == "NATIVE_PE")
+            {
+                var exports = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (dirCount != 0 && (U32(directories) != 0 || U32(directories + 4) != 0))
+                {
+                    long begin = U32(directories), span = U32(directories + 4);
+                    Check(span >= 40);
+                    long directory = Map(begin, span);
+                    long functions = U32(directory + 20), names = U32(directory + 24);
+                    Check(functions <= 4096 && names <= 4096);
+                    long addresses = functions == 0 ? 0 : Map(U32(directory + 28), functions * 4);
+                    long pointers = names == 0 ? 0 : Map(U32(directory + 32), names * 4);
+                    long ordinals = names == 0 ? 0 : Map(U32(directory + 36), names * 2);
+                    string prior = null;
+                    int budget = 65536;
+                    for (int i = 0; i < names; i++)
+                    {
+                        long rva = U32(pointers + i * 4);
+                        string symbol = ReadName(Map(rva, 1), size, 256);
+                        Check((budget -= symbol.Length) >= 0 && string.CompareOrdinal(prior, symbol) < 0);
+                        foreach (char c in symbol) Check(c is >= '!' and <= '~');
+                        Map(rva, symbol.Length + 1);
+                        prior = symbol;
+                        int index = U16(ordinals + i * 2);
+                        Check(index < functions);
+                        long target = U32(addresses + index * 4);
+                        exports.Add(symbol, target >= begin && target < begin + span ? "Forwarded export." :
+                            sections.Any(s => s.Executable && target >= s.Va && target < s.Va + s.Backed)
+                                ? null : "No file-backed executable export address.");
+                    }
+                }
+                image.Exports = exports;
+                return image;
+            }
+
             long corSize = U32(cli + 4);
             Check(corSize >= 72);
             long cor = Map(U32(cli), corSize);
@@ -220,14 +283,16 @@ internal sealed class PeImage
             image.Version = VersionAt(offsets[32] + 4);
             image.Mvid = new Guid(mvid).ToString("D");
             image.References = references;
+            image.CorFlags = U32(cor + 16);
             image.Code = CodeInspection.Inspect(bytes, start, name, rows, widths, offsets, str, blob,
-                streams, Map, (U32(cor + 16) & 1) != 0, image.Size == available ? library : null, cor);
+                streams, Map, (image.CorFlags & 1) != 0, image.Size == available ? library : null, cor);
             // Optional original filename. It must never become an export path.
             if (ReadIndex(offsets[0] + 2, str) != 0)
                 image.ModuleName = NameAt(offsets[0] + 2);
         }
         catch (Exception e) when (e is InvalidDataException || e is DecoderFallbackException)
         {
+            if (image.Kind == "NATIVE_PE") return image;
             image.Warning = image.Kind == "DOTNET" ? "Invalid module name." :
                 "Unrecognized or incomplete CLI metadata, module without a manifest, or limit exceeded.";
         }

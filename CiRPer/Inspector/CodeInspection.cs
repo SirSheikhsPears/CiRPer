@@ -24,6 +24,8 @@ internal sealed class CodeInspection
     internal readonly Dictionary<string, int> AiTypes = new();
     internal readonly Dictionary<int, (int Size, string Name)> Embedded = new();
     internal readonly HashSet<string> Hints = new(StringComparer.OrdinalIgnoreCase);
+    internal Dictionary<int, (string Module, string Name, bool Exact, string Site)> Imports;
+    internal string ImportIssue, HintIssue;
 
     // Only the framework opcode catalogue is reflected. No type from the image is loaded.
     private static readonly Dictionary<int, OpCode> Opcodes = new();
@@ -215,7 +217,8 @@ internal sealed class CodeInspection
         var utf8 = new UTF8Encoding(false, true);
         var utf16 = new UnicodeEncoding(false, false, true);
         var references = new Dictionary<int, (string Type, string Scope, int Rid)>();
-        var imports = new Dictionary<int, string>();
+        var imports = new Dictionary<int, (string Module, string Name, bool Exact, string Site)>();
+        int verified = 0;
         var callers = new Dictionary<int, (int Method, int Offset, string Op)>();
         int referenceBudget = 131072;
         var findings = new List<(int Method, string Text, string Category, (string Category, string Scope) Source)>();
@@ -586,7 +589,15 @@ internal sealed class CodeInspection
                         target = labels[id] + $" [MethodDef 0x06{id:X6}]";
                         if ((flags & 0x2000) != 0)
                         {
-                            if (imports.TryGetValue(id, out string import) && import != null) target += " → " + import;
+                            if (imports.TryGetValue(id, out var import) && import.Module != null)
+                            {
+                                target += import.Name == null ? " → import path withheld" : $" → {import.Module}!{import.Name}";
+                                if (import.Site == null && op.Value is 0x27 or 0x28)
+                                {
+                                    import.Site = $" · MethodDef 0x06{current:X6} IL_{il:X4} {op.Name}";
+                                    imports[id] = import;
+                                }
+                            }
                             else Issue("P/Invoke target unresolved.");
                         }
                     }
@@ -802,17 +813,26 @@ internal sealed class CodeInspection
                     try
                     {
                         var import = Row(28, i);
-                        import.Skip(2);
+                        int attributes = import.U16();
                         int moduleWidth = rows[26] >= 65536 ? 4 : 2;
                         int link = Index(import, widths[28] - 2 - str - moduleWidth);
                         if ((link & 1) == 0) continue;
                         int id = link >> 1;
                         Check(id > 0 && id <= count);
+                        if (imports.ContainsKey(id))
+                        {
+                            imports[id] = default;
+                            continue;
+                        }
                         string name = Name(import);
                         string module = Name(Row(26, Index(import, moduleWidth)));
-                        string descriptor = module + "!" + name;
-                        imports[id] = imports.ContainsKey(id) ? null :
-                            descriptor.IndexOfAny(new[] { '/', '\\', ':', '@', '?', '#' }) < 0 ? descriptor : "import path withheld";
+                        Check((attributes & 0xC888) == 0 && (attributes & 0x30) != 0x30 &&
+                            (attributes & 0x3000) != 0x3000 && (attributes & 0x700) is >= 0x100 and <= 0x500);
+                        int path = module.LastIndexOfAny(new[] { '/', '\\', ':' });
+                        bool hidden = path >= 0 || module.IndexOfAny(new[] { '@', '?', '#' }) >= 0 ||
+                            name.IndexOfAny(new[] { '/', '\\', ':', '@', '?', '#' }) >= 0;
+                        foreach (char c in name) if (c is < '!' or > '~') hidden = true;
+                        imports.Add(id, (module.Substring(path + 1), hidden ? null : name, (attributes & 1) != 0, null));
                     }
                     catch (Exception ex) when (DataError(ex)) { Failure(ex); }
                 }
@@ -852,13 +872,29 @@ internal sealed class CodeInspection
                         labels[current] += "::" + name;
                         if (name is ".ctor" or ".cctor") constructors++;
                     }
-                    catch (Exception ex) when (DataError(ex)) { Failure(ex); labels[current] += "::?"; }
+                    catch (Exception ex) when (DataError(ex))
+                    {
+                        if ((flags & 0x2000) != 0) result.ImportIssue = "Invalid P/Invoke method name.";
+                        Failure(ex);
+                        labels[current] += "::?";
+                    }
                     try
                     {
                         var sig = Blob(Index(method, blob));
-                        Parameters(sig, sig.U8());
+                        int convention = sig.U8();
+                        Parameters(sig, convention);
+                        if ((flags & 0x2000) != 0)
+                        {
+                            Check((flags & 0x410) == 0x10 && rva == 0 && convention == 0 &&
+                                imports.TryGetValue(current, out var entry) && entry.Module != null);
+                            verified++;
+                        }
                     }
-                    catch (Exception ex) when (DataError(ex)) { Failure(ex); }
+                    catch (Exception ex) when (DataError(ex))
+                    {
+                        if ((flags & 0x2000) != 0) result.ImportIssue = "Invalid P/Invoke method or missing ImplMap.";
+                        Failure(ex);
+                    }
                 }
                 for (current = 1; current <= count; current++)
                 {
@@ -897,6 +933,10 @@ internal sealed class CodeInspection
         }
         catch (Exception ex) when (DataError(ex)) { Failure(ex); }
 
+        if (verified != rows[28] || verified != imports.Count)
+            result.ImportIssue = "Invalid, unsupported or incomplete P/Invoke declarations.";
+        else if (verified != 0 && result.ImportIssue == null)
+            result.Imports = imports;
         current = 0;
         if (detailBudget < 0) Issue("Finding detail limit reached. Counts include further matches.");
         for (int i = 0; i < findings.Count; i++)
@@ -1059,6 +1099,7 @@ internal sealed class CodeInspection
                 if (game && (result.GameApi == null || via != null))
                     result.GameApi = $"{reference.Example} → {reference.Key}";
             }
+            bool hintsOnly = false;
             try
             {
                 result.Identity = Identity(Row(32, 1), true);
@@ -1092,7 +1133,7 @@ internal sealed class CodeInspection
                             TypeUse(target >> 2, $"TypeDef #{id} {TypeName(owner)} implements ");
                     }
                 }
-                Limit(rows[40] <= 1024 && rows[26] <= 512);
+                Limit(rows[40] <= 1024);
                 var directory = Part(cor + 24, 8);
                 long rva = directory.U32(), length = directory.U32();
                 long first = length == 0 ? 0 : map(rva, length);
@@ -1110,6 +1151,8 @@ internal sealed class CodeInspection
                     if (size >= 64 && data[at] == 'M' && data[at + 1] == 'Z')
                         result.Embedded.Add(at, (size, name));
                 }
+                hintsOnly = true;
+                Limit(rows[26] <= 512);
                 for (int i = 1; i <= rows[26]; i++)
                 {
                     string module = Name(Row(26, i));
@@ -1136,7 +1179,8 @@ internal sealed class CodeInspection
             }
             catch (Exception ex) when (DataError(ex) || ex is System.Security.Cryptography.CryptographicException)
             {
-                result.GraphIssue = ex is InvalidOperationException ? "Dependency reader limit." : "Incomplete dependency metadata.";
+                if (hintsOnly) result.HintIssue = "ModuleRef or #US hints incomplete.";
+                else result.GraphIssue = ex is InvalidOperationException ? "Dependency reader limit." : "Incomplete dependency metadata.";
             }
             return result;
         }

@@ -158,7 +158,7 @@ internal sealed partial class Package
                 Guide = "README.txt";
                 package.PlanMaps(this, roots, loose, previous, choice, uncheckedFiles);
             }
-            else if (!maps && previous != null)
+            if (previous != null && (!maps || Choices == null && loose?.Count == 0))
             {
                 var last = previous.Choices != null && choice >= 0 && choice < previous.Choices.Length
                     ? previous.Choices[choice] : previous.PausedChoice;

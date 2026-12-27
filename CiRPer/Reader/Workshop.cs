@@ -131,7 +131,10 @@ internal sealed partial class Workshop
     }
 
     internal readonly List<Item> Files = new();
-    internal bool Incomplete, Single;
+    internal bool Single;
+    private bool contentIncomplete, incompleteIndex;
+    private string codeGap;
+    internal bool Incomplete => contentIncomplete || codeGap != null;
     internal string FolderId, ArchiveHash, ZipIssue;
     internal int Matched, Records;
     private readonly string path;
@@ -176,9 +179,11 @@ internal sealed partial class Workshop
         return true;
     }
 
-    private void Skip(Item file, string reason)
+    private void Skip(Item file, string reason, bool scanned = false)
     {
-        Incomplete = file.Skipped = true;
+        file.Skipped = true;
+        if (scanned) contentIncomplete = true;
+        else codeGap ??= "Skipped input or incomplete index. A consumer may be missing.";
         file.Review(reason);
     }
 
@@ -311,7 +316,7 @@ internal sealed partial class Workshop
         int stop = 0;
         foreach (var range in spans.OrderBy(s => s.First))
         {
-            if (range.First > stop) Incomplete = true;
+            if (range.First > stop) codeGap ??= "Unindexed ZIP data. A consumer may be missing.";
             if (range.First < stop)
             {
                 Skip(previous, "Overlapping ZIP entries.");
@@ -319,7 +324,7 @@ internal sealed partial class Workshop
             }
             if (range.Last > stop) { stop = range.Last; previous = range.File; }
         }
-        if (stop != start) Incomplete = true;
+        if (stop != start) codeGap ??= "Unindexed ZIP data. A consumer may be missing.";
         if (Incomplete) ZipIssue = "Unindexed bytes, invalid headers or skipped entries. Only validated ZIP members inspected.";
     }
 
@@ -363,9 +368,11 @@ internal sealed partial class Workshop
         if (root?.Length is > 0 and <= 20 && root.All(c => c >= '0' && c <= '9') &&
             (folder || set.Files.All(i => i.Name.StartsWith(root + "/", StringComparison.Ordinal))))
             set.FolderId = root;
+        set.incompleteIndex = set.Incomplete;
         Package active = null;
         foreach (var file in set.Files.Where(i => !i.Skipped).OrderBy(i => i.Name, StringComparer.Ordinal))
         {
+            bool scanned = false;
             try
             {
                 if (file.Size > Package.MaxBytes || file.Packed > Package.MaxBytes || (archive && file.Size > file.Packed * 256L))
@@ -394,7 +401,8 @@ internal sealed partial class Workshop
                         ? main[0].Value("assetType") ?? "CRP" : "CRP";
                     file.Note($"CRP v{package.Version} · {package.Name} · {package.Main} · MD5 {package.Matched}/{package.Records.Count}");
                     foreach (string warning in package.Warnings) file.Review(warning);
-                    if (package.Rows.Any(r => r.Error != null || r.Info.ContainsKey("scan"))) set.Incomplete = true;
+                    if (package.Rows.Any(r => r.Error != null || r.Info.ContainsKey("scan") || r.Info.ContainsKey("partialPE")))
+                        set.codeGap ??= "Invalid CRP record or incomplete PE scan. A consumer may be missing.";
                     if (!set.Single && package.Snapshot() is Resource image)
                     {
                         file.PreviewStart = image.Offset;
@@ -404,13 +412,10 @@ internal sealed partial class Workshop
                     {
                         if (r.Danger != null) file.High(r.Danger);
                         if (r.PE != null) set.AddCode(file, r);
-                        else
-                        {
-                            if (r.Info.ContainsKey("partialPE") || r.Info.ContainsKey("scan")) set.Incomplete = true;
-                            if (!set.Single && r.Issue is string reason) file.Review($"CRP @{r.Offset} · {reason}");
-                        }
+                        else if (!set.Single && r.Issue is string reason) file.Review($"CRP @{r.Offset} · {reason}");
                     }
                     set.CollectAI(file, package);
+                    scanned = true;
                     if (!set.Single)
                     {
                         set.BridgeAsset(file, package);
@@ -422,23 +427,28 @@ internal sealed partial class Workshop
                     if (file.Name.EndsWith(".crp", StringComparison.OrdinalIgnoreCase))
                         file.Review("Missing CRP signature.");
                     set.ScanCode(file, bytes, "file");
-                    set.Animation(file, bytes);
+                    set.Animation(file, bytes, ref scanned);
                     set.Effects(file, bytes);
                 }
             }
             catch (Exception e) when (!set.Single && Recoverable(e))
             {
-                set.Skip(file, e is InvalidDataException ? e.Message : "Read or analysis failed: " + e.GetType().Name);
+                if (file.Sha256 == null) set.incompleteIndex = true;
+                set.Skip(file, e is InvalidDataException ? e.Message : "Read or analysis failed: " + e.GetType().Name, scanned);
             }
         }
-        foreach (Action resolve in new Action[] { set.ResolveBridges, set.ResolveEffects, set.ResolveCode })
+        set.ResolveBridges();
+        try { set.ResolveEffects(); }
+        catch (InvalidDataException e)
         {
-            try { resolve(); }
-            catch (InvalidDataException e)
-            {
-                set.Incomplete = true;
-                foreach (var file in set.Files) file.Review(e.Message);
-            }
+            set.contentIncomplete = true;
+            foreach (var (file, _) in set.definitions) file.Review(e.Message);
+        }
+        try { set.ResolveCode(); }
+        catch (InvalidDataException e)
+        {
+            set.codeGap = e.Message;
+            foreach (var node in set.codeNodes) node.Missing(e.Message);
         }
         return (set, active);
     }
@@ -448,7 +458,7 @@ internal sealed partial class Workshop
         file.HasCode = true;
         if (++codeCount > 128)
         {
-            Incomplete = true;
+            codeGap ??= "128 PE graph limit reached.";
             file.Review("128 PE graph limit reached.");
             return;
         }
@@ -462,23 +472,26 @@ internal sealed partial class Workshop
         for (int p = 0; p + 1 < bytes.Length; p++)
         {
             if (bytes[p] != 'M' || bytes[p + 1] != 'Z') continue;
+            bool standalone = layer == "file" && p == 0;
             if (++candidates > 65536 || codeCount >= 128)
             {
-                Incomplete = true;
+                if (standalone) incompleteIndex = true;
+                codeGap ??= "PE scan incomplete: candidate or image limit.";
                 file.Review("PE scan incomplete: candidate or image limit.");
                 return;
             }
-            var pe = PeImage.Parse(bytes, p, bytes.Length, null, out bool signature);
+            var pe = PeImage.Parse(bytes, p, bytes.Length, null, out bool signature, standalone);
             if (pe == null)
             {
                 if (signature)
                 {
-                    Incomplete = true;
+                    if (standalone) incompleteIndex = true;
+                    codeGap ??= "Unresolved PE structure. A consumer may be missing.";
                     file.Review($"{layer} +{p}: unresolved PE signature.");
                 }
                 continue;
             }
-            if (layer == "file" && p == 0) file.Kind = pe.Kind;
+            if (standalone) file.Kind = pe.Kind;
             string danger = file.Risk != null ? null : Package.ImageConflict(bytes, kind, 0, bytes.Length, layer == "file" ? file.Name : null, p);
             if (danger != null) file.High(layer + " · " + danger);
             using var sha = SHA256.Create();
@@ -494,8 +507,7 @@ internal sealed partial class Workshop
             var node = codeNodes.FirstOrDefault(n => n.File == file && n.Offset == row.Offset && n.Layer == "file");
             row.Check = node?.Risk != null ? "High risk · " + node.Risk :
                 node?.Gap != null ? "Analysis incomplete · " + node.Gap :
-                node == null ? "Analysis incomplete · no graph result." :
-                node.PE.Kind == "DOTNET" && !node.Linked && Incomplete ? "Analysis incomplete · unresolved local graph." : null;
+                node == null ? "Analysis incomplete · no graph result." : null;
             if (node?.Risk != null) row.Priority = 2;
         }
         if (row.Danger != null) row.Priority = 2;
