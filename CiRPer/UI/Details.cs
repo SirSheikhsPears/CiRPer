@@ -257,11 +257,11 @@ internal sealed partial class CiRPer
             Section("Resource relationships");
             if (r.Type == 4) Put("Selecting a mesh includes confirmed materials and DDS across all uses.\n", Secondary);
             bool columns = false;
-            foreach (var (heading, link) in package.LinkedTextures(r))
+            foreach (var (linkHeading, link) in package.LinkedTextures(r))
             {
-                if (heading != null)
+                if (linkHeading != null)
                 {
-                    string caption = excluded.Contains(link.Material) ? heading + " · Excluded" : heading;
+                    string caption = excluded.Contains(link.Material) ? linkHeading + " · Excluded" : linkHeading;
                     foreach (string part in caption.Split('\n')) Put(Clean(part) + "\n", Primary, bold);
                     columns = false;
                     continue;
