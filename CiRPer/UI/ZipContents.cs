@@ -1,0 +1,257 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Windows.Forms;
+using static CrpInspector.CiRPer;
+
+namespace CrpInspector;
+
+internal sealed class ZipContents : Panel
+{
+    private readonly ListBox contents = new() { Dock = DockStyle.Fill, DrawMode = DrawMode.OwnerDrawVariable,
+        IntegralHeight = false, BackColor = Surface, ForeColor = Primary, BorderStyle = BorderStyle.None,
+        AccessibleName = "ZIP contents", AccessibleDescription = "Space toggles a file or restores an exclusion." };
+    private readonly Label zipName = new() { Dock = DockStyle.Top, Height = 40, AutoEllipsis = true,
+        TextAlign = ContentAlignment.BottomLeft, UseMnemonic = false };
+    private readonly Label planned = new() { Dock = DockStyle.Bottom, Height = 64, ForeColor = ZipWhite,
+        Text = "Planned files", TextAlign = ContentAlignment.MiddleLeft };
+    private readonly Label totals = new() { Dock = DockStyle.Top, Height = 33, ForeColor = ZipMuted,
+        TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+    private Package.ZipPlan plan;
+    private Predicate<Resource> hidden;
+    internal event Action<string, string, Resource> OutputChanged;
+    internal event Action<Resource> Restore, Dismiss;
+
+    private sealed class ZipLine(string name, string kind, string note = null, Resource omitted = null,
+        string path = null, string key = null, Resource original = null)
+    {
+        internal readonly string Name = name, Note = note, Path = path, Key = key ?? path;
+        internal string Kind = kind;
+        internal readonly Resource Omitted = omitted, Original = original;
+        public override string ToString() => Name + "  " + Kind;
+    }
+
+    internal void Configure(FontFamily family, Font heading, Predicate<Resource> hidden)
+    {
+        this.hidden = hidden;
+        planned.Font = heading;
+        var headingFamily = heading.FontFamily;
+        contents.HandleCreated += (_, _) => SetWindowTheme(contents.Handle, "DarkMode_Explorer", null);
+        Controls.AddRange(new Control[] { contents, planned, totals, zipName });
+        var nameFont = new Font(headingFamily, 14.25f, FontStyle.Bold);
+        var countFont = new Font(family, 11.25f);
+        var listFont = new Font(family, 11);
+        zipName.Font = nameFont;
+        zipName.ForeColor = ZipWhite;
+        totals.Font = countFont;
+        contents.Font = listFont;
+        var bold = new Font(headingFamily, 11, FontStyle.Bold);
+        var small = new Font(family, 10.5f);
+        var tip = new ToolTip();
+        var text = ColorTranslator.FromHtml("#D6DCDF");
+        var amber = ColorTranslator.FromHtml("#EFD3A0");
+        var background = new SolidBrush(Surface);
+        var rule = new Pen(ColorTranslator.FromHtml("#3C4346"));
+        var edge = new Pen(ColorTranslator.FromHtml("#4A5054"));
+        var button = new SolidBrush(ColorTranslator.FromHtml("#303437"));
+        Disposed += (_, _) =>
+        {
+            nameFont.Dispose(); countFont.Dispose(); listFont.Dispose();
+            bold.Dispose(); small.Dispose(); tip.Dispose();
+            background.Dispose(); rule.Dispose(); edge.Dispose(); button.Dispose();
+        };
+        int Px(int n) => n * contents.DeviceDpi / 96;
+        planned.Paint += (_, e) =>
+        {
+            if (plan != null) TextRenderer.DrawText(e.Graphics, plan.Count.ToString("N0"), planned.Font,
+                planned.ClientRectangle, ZipAccent, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        };
+        contents.MeasureItem += (_, e) =>
+        {
+            var line = e.Index >= 0 && e.Index < contents.Items.Count ? (ZipLine)contents.Items[e.Index] : null;
+            e.ItemHeight = Math.Min(255, Px(line?.Omitted != null ? 36 : line != null && line.Kind == null && e.Index > 0 ? 64 : 30));
+        };
+        Rectangle RestoreBox(Rectangle r) => new(r.Right - Px(132), r.Top + 1, Px(96), r.Height - 3);
+        Rectangle CloseBox(Rectangle r) => new(r.Right - Px(34), r.Top, Px(32), r.Height);
+        contents.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0 || e.Index >= contents.Items.Count) return;
+            var line = (ZipLine)contents.Items[e.Index];
+            var r = e.Bounds;
+            var g = e.Graphics;
+            g.FillRectangle(background, r);
+            bool section = line.Name is "resources/" or "derived/";
+            bool heading = line.Kind == null;
+            bool indent = line.Key != null;
+            if (heading) r = Rectangle.FromLTRB(r.Left, r.Bottom - Px(30), r.Right, r.Bottom);
+            if (section) g.DrawLine(rule, r.Left, r.Top, r.Right, r.Top);
+            const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
+            int right = r.Right;
+            if (line.Omitted != null)
+            {
+                var box = RestoreBox(r);
+                g.FillRectangle(button, box);
+                g.DrawRectangle(edge, box);
+                TextRenderer.DrawText(g, line.Kind, contents.Font, box, ZipWhite, flags | TextFormatFlags.HorizontalCenter);
+                TextRenderer.DrawText(g, "×", bold, CloseBox(r), Warning, flags | TextFormatFlags.HorizontalCenter);
+                right = box.Left - Px(8);
+            }
+            else if (!heading)
+            {
+                TextRenderer.DrawText(g, line.Kind, small, r, ZipMuted, flags | TextFormatFlags.Right);
+                right -= TextRenderer.MeasureText(g, line.Kind, small).Width + Px(6);
+            }
+            if (indent)
+            {
+                var check = new Rectangle(r.Left + 2, r.Top + (r.Height - Px(16)) / 2, Px(16), Px(16));
+                if (plan.Omitted.Contains(line.Path)) ControlPaint.DrawBorder(g, check, Primary, ButtonBorderStyle.Solid);
+                else ControlPaint.DrawMenuGlyph(g, check, MenuGlyph.Checkmark, Canvas, ReaderBlue);
+            }
+            int left = r.Left + Px(indent ? 24 : 2);
+            if (right > left)
+                TextRenderer.DrawText(g, line.Name, section || heading ? bold : contents.Font,
+                    Rectangle.FromLTRB(left, r.Top, right, r.Bottom),
+                    section ? ZipAccent : heading ? amber : indent || line.Omitted != null ? text : ZipWhite, flags);
+            e.DrawFocusRectangle();
+        };
+        contents.MouseMove += (_, e) =>
+        {
+            int i = contents.IndexFromPoint(e.Location);
+            var line = i < 0 ? null : (ZipLine)contents.Items[i];
+            string help = line?.Note ?? "";
+            if (tip.GetToolTip(contents) != help) tip.SetToolTip(contents, help);
+            contents.Cursor = line?.Key != null || (line?.Omitted != null &&
+                (RestoreBox(contents.GetItemRectangle(i)).Contains(e.Location) ||
+                 CloseBox(contents.GetItemRectangle(i)).Contains(e.Location))) ? Cursors.Hand : Cursors.Default;
+        };
+        void Change(int index, bool dismiss = false)
+        {
+            if (!Enabled || index < 0 || index >= contents.Items.Count) return;
+            var line = (ZipLine)contents.Items[index];
+            if (line.Key != null) OutputChanged?.Invoke(line.Key, line.Path, line.Original);
+            else if (line.Omitted != null)
+            {
+                if (dismiss) Dismiss?.Invoke(line.Omitted);
+                else Restore?.Invoke(line.Omitted);
+            }
+        }
+        contents.MouseUp += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            int i = contents.IndexFromPoint(e.Location);
+            if (i < 0) return;
+            var bounds = contents.GetItemRectangle(i);
+            if (((ZipLine)contents.Items[i]).Key != null || RestoreBox(bounds).Contains(e.Location)) Change(i);
+            else if (CloseBox(bounds).Contains(e.Location)) Change(i, true);
+        };
+        contents.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode is not (Keys.Enter or Keys.Space)) return;
+            e.SuppressKeyPress = true;
+            Change(contents.SelectedIndex);
+        };
+    }
+
+    internal void ShowPlan(Package.ZipPlan next, Package package, string filename, bool oneFile)
+    {
+        plan = next;
+        if (!Visible && plan != null) return;
+        bool sameRows = oneFile && planned.Visible == (plan.Count > 0);
+        int selectedIndex = contents.SelectedIndex, top = contents.TopIndex;
+        contents.BeginUpdate();
+        try
+        {
+            if (!sameRows)
+            {
+                contents.Items.Clear();
+                if (!oneFile) zipName.Text = Clean(filename);
+            }
+            planned.Visible = plan?.Count > 0;
+            planned.Invalidate();
+            string originals = plan?.Saved.Count == 1 ? "1 original" : $"{plan?.Saved.Count:N0} originals";
+            totals.Text = plan == null || plan.Count == 0 ? "No files selected for ZIP" :
+                $"{originals}    ·    {plan.DerivedCount:N0} derived    ·    " +
+                (plan.Guide == null ? "1 support file" : "2 support files");
+            if (plan == null) return;
+            string derived = plan.DerivedCount == 1 ? "1 file" : $"{plan.DerivedCount:N0} files";
+            if (sameRows)
+            {
+                ((ZipLine)contents.Items[0]).Kind = originals;
+                if (plan.Derived.Count + plan.Maps.Count != 0)
+                    ((ZipLine)contents.Items[plan.Originals.Length + 1]).Kind = derived;
+                contents.Invalidate();
+                return;
+            }
+            void Add(string name, string kind, string note = null, Resource omitted = null,
+                string path = null, string key = null, Resource original = null) =>
+                contents.Items.Add(new ZipLine(name, kind, note, omitted, path, key, original));
+            if (plan.Originals.Length != 0)
+            {
+                Add("resources/", originals);
+                foreach (var row in plan.Originals)
+                {
+                    string path = plan.Paths[row];
+                    string kind = row.Type == 4 ? "Mesh" : row.Type == 2 ? "Material" :
+                        row.Layer == "file" && row.Kind is ("DDS" or "PNG" or "JPEG") && package.ImageSuffix(row) == null
+                            ? "BIN only" : LabelOf(row);
+                    Add(System.IO.Path.GetFileName(path), kind, path + (plan.Manual.Contains(row) ? " · Selected" : " · Linked"), path: path, original: row);
+                }
+                if (plan.Derived.Count + plan.Maps.Count != 0)
+                    Add("derived/", derived);
+                foreach (var item in plan.Derived)
+                    Add(System.IO.Path.GetFileName(item.Name), item.Row.Type == 4 ? "OBJ" : "JSON",
+                        item.Name + " · Planned if supported", path: item.Name);
+                foreach (var map in plan.Maps)
+                    Add(map.Name.Substring("derived/".Length), "Generated PNG", map.Name + " · " + map.Property +
+                        (map.Channel != 'n' ? "" : map.FromXY ? " · Z = f(X,Y)" : " · Z = 1"), path: map.Name, key: map.Key);
+                if (plan.Conflicts?.Count > 0)
+                    Add("Merged PNGs · Review conflicting choices", "Included", string.Join("\n", plan.Conflicts));
+                foreach (string note in plan.MapNotes) Add(note, "Map note", note);
+                if (plan.Count != 0)
+                {
+                    Add(Package.ZipPlan.ManifestName, "Generated");
+                    if (plan.Guide != null) Add(plan.Guide, "Generated");
+                }
+            }
+            void Missing(string caption, HashSet<Resource> users)
+            {
+                string Model(Resource mesh) => $"#{mesh.Index} " + Clean(package.DisplayName(mesh));
+                Add(caption, "Incomplete set", caption);
+                if (users.Count == 0) return;
+                var names = users.Select(Model).ToArray();
+                string first = names[0];
+                int shown = names.Length == 2 && first.Length + names[1].Length <= 32 ? 2 : 1;
+                if (shown == 2) first += " · " + names[1];
+                if (first.Length > 36) first = first.Substring(0, 36) + "…";
+                Add("Used by " + first, names.Length > shown ? $"+{names.Length - shown} more" : "",
+                    string.Join("\n", names, 0, Math.Min(names.Length, 8)));
+                for (int i = 8; i < names.Length; i += 8)
+                    Add(names[i], $"Models {i + 1}–{Math.Min(i + 8, names.Length)}",
+                        string.Join("\n", names, i, Math.Min(names.Length - i, 8)));
+            }
+            foreach (var gap in plan.Gaps)
+                if (gap.Key.Dds == null)
+                {
+                    string file = gap.Key.Map.Substring("derived/".Length);
+                    string z = !file.EndsWith("_n.png", StringComparison.Ordinal) ? "" :
+                        !plan.Constant || file.StartsWith("Z_from_XY/", StringComparison.Ordinal) ? "Z = f(X,Y) · " : "Z = 1 · ";
+                    Missing("Omitted · " + z + file, gap.Value);
+                }
+            if (plan.Excluded.Any(r => !hidden(r)) || plan.Gaps.Keys.Any(k => k.Dds != null))
+                Add("Excluded by you", null);
+            foreach (var row in plan.Excluded)
+                if (!hidden(row))
+                    Add(Clean(package.DisplayName(row, file: true)) + (row.Kind == "DDS" ? ".dds" : ".bin"), "Restore",
+                        $"#{row.Index} · Restore to export. × hides this notice only.", row);
+            foreach (var gap in plan.Gaps)
+                if (gap.Key.Dds is Resource dds)
+                    Missing($"DDS #{dds.Index} · Missing {gap.Key.Map}" + (hidden(dds) ? " · Restore via Use" : ""), gap.Value);
+            if (selectedIndex >= 0 && selectedIndex < contents.Items.Count) contents.SelectedIndex = selectedIndex;
+            if (top > 0 && top < contents.Items.Count) contents.TopIndex = top;
+        }
+        finally { contents.EndUpdate(); }
+    }
+
+}

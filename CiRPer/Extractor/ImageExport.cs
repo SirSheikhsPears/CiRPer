@@ -39,70 +39,81 @@ internal sealed partial class Package
         return null;
     }
 
-    // The caller supplies only an admitted file. Bound the returned bitmap to 512 × 256.
-    internal Bitmap PreviewImage(Resource image)
+    // Only the separate viewer requests the original pixels.
+    internal Bitmap PreviewImage(Resource image, bool full)
     {
         if (ImageSuffix(image) == null) return null;
         int w, h;
-        byte[] pixels;
+        Size original;
+        byte[] bgr = null, alpha = null;
+        Wic.BitmapSource src = null;
+        using var input = image.Kind == "DDS" ? null : new MemoryStream(data, image.Offset, image.Size, false);
         if (image.Kind == "DDS")
         {
             int p = image.Offset, start = 128;
-            int block = ((char)data[p + 87]) switch { '1' => 8, '5' => 16, _ => 0 };
+            int block = data[p + 87] == '1' ? 8 : 16;
             w = BitConverter.ToInt32(data, p + 16);
             h = BitConverter.ToInt32(data, p + 12);
-            if (block == 0 || MapPixels(w, h) == 0) return null;
+            if (MapPixels(w, h) == 0) return null;
+            original = new Size(w, h);
             // Prefer a stored mip. Sample blocks directly if the chain ends too early.
             int levels = BitConverter.ToInt32(data, p + 28);
-            while ((w > 512 || h > 256) && levels-- > 1)
+            while (!full && (w > 512 || h > 256) && levels-- > 1)
             {
                 start += ((w + 3) / 4) * ((h + 3) / 4) * block;
                 w = Math.Max(1, w / 2);
                 h = Math.Max(1, h / 2);
             }
             int step = 1;
-            while (w > 512 * step || h > 256 * step) step *= 2;
-            var bgr = DecodeMip(image, w, h, block == 16 || (data[p + 80] & 1) != 0, out var alpha, start, step);
+            while (!full && (w > 512 * step || h > 256 * step)) step *= 2;
+            bgr = DecodeMip(image, w, h, block == 16 || (data[p + 80] & 1) != 0, out alpha, start, step);
             w = (w + step - 1) / step;
             h = (h + step - 1) / step;
-            pixels = new byte[4 * w * h];
-            for (int i = 0; i < w * h; i++)
-            {
-                pixels[4 * i] = bgr[3 * i];
-                pixels[4 * i + 1] = bgr[3 * i + 1];
-                pixels[4 * i + 2] = bgr[3 * i + 2];
-                pixels[4 * i + 3] = alpha?[i] ?? (byte)255;
-            }
         }
         else
         {
             if (image.Kind is not ("PNG" or "JPEG") || image.Size > 32 * 1024 * 1024) return null;
-            using var input = new MemoryStream(data, image.Offset, image.Size, false);
             const Wic.BitmapCreateOptions flags = Wic.BitmapCreateOptions.IgnoreColorProfile;
             Wic.BitmapDecoder decoder = image.Kind == "PNG"
                 ? new Wic.PngBitmapDecoder(input, flags, Wic.BitmapCacheOption.None)
                 : new Wic.JpegBitmapDecoder(input, flags, Wic.BitmapCacheOption.None);
-            Wic.BitmapSource src = decoder.Frames[0];
+            src = decoder.Frames[0];
             w = src.PixelWidth;
             h = src.PixelHeight;
             if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || (long)w * h > 33554432) return null;
+            original = new Size(w, h);
             double scale = Math.Min(512.0 / w, 256.0 / h);
-            if (scale < 1) src = new Wic.TransformedBitmap(src, new System.Windows.Media.ScaleTransform(scale, scale));
+            if (!full && scale < 1) src = new Wic.TransformedBitmap(src, new System.Windows.Media.ScaleTransform(scale, scale));
             src = new Wic.FormatConvertedBitmap(src, System.Windows.Media.PixelFormats.Bgra32, null, 0);
             w = src.PixelWidth;
             h = src.PixelHeight;
-            if (w <= 0 || h <= 0 || w > 512 || h > 256) return null;
-            pixels = new byte[4 * w * h];
-            src.CopyPixels(pixels, 4 * w, 0);
+            if (w <= 0 || h <= 0 || (!full && (w > 512 || h > 256))) return null;
         }
-        var result = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        var result = new Bitmap(w, h, PixelFormat.Format32bppArgb) { Tag = original };
         try
         {
             var bits = result.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, result.PixelFormat);
             try
             {
                 if (bits.Stride != 4 * w) throw new InvalidDataException("Unexpected preview stride.");
-                Marshal.Copy(pixels, 0, bits.Scan0, pixels.Length);
+                if (src != null)
+                    src.CopyPixels(System.Windows.Int32Rect.Empty, bits.Scan0, bits.Stride * h, bits.Stride);
+                else
+                {
+                    var row = new byte[bits.Stride];
+                    for (int y = 0; y < h; y++)
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            int i = y * w + x;
+                            row[4 * x] = bgr[3 * i];
+                            row[4 * x + 1] = bgr[3 * i + 1];
+                            row[4 * x + 2] = bgr[3 * i + 2];
+                            row[4 * x + 3] = alpha?[i] ?? (byte)255;
+                        }
+                        Marshal.Copy(row, 0, IntPtr.Add(bits.Scan0, y * bits.Stride), row.Length);
+                    }
+                }
             }
             finally { result.UnlockBits(bits); }
             return result;
@@ -114,12 +125,13 @@ internal sealed partial class Package
         width is > 0 and <= 8192 && height is > 0 and <= 8192 && (long)width * height <= 16777216
             ? width * height : 0;
 
-    // Only admitted, complete DXT1 / DXT5 images reach this point.
+    // Preview also accepts complete DXT3 blocks. Map export still admits only DXT1 / DXT5.
     private byte[] DecodeMip(Resource image, int width, int height, bool readAlpha, out byte[] alpha,
         int start = 128, int step = 1)
     {
         bool bc3 = data[image.Offset + 87] == '5';
-        int block = bc3 ? 16 : 8;
+        bool bc2 = data[image.Offset + 87] == '3';
+        int block = bc2 || bc3 ? 16 : 8;
         if (MapPixels(width, height) == 0)
             throw new InvalidDataException("DDS exceeds the 8192-axis or 16777216-pixel limit.");
         long blocks = ((width + 3L) / 4) * ((height + 3L) / 4);
@@ -140,7 +152,7 @@ internal sealed partial class Package
                 int p = image.Offset + start + (y / 4 * ((width + 3) / 4) + x / 4) * block;
                 int color = p + block - 8;
                 int a = BitConverter.ToUInt16(data, color), b = BitConverter.ToUInt16(data, color + 2);
-                bool four = bc3 || a > b;
+                bool four = bc2 || bc3 || a > b;
                 for (int c = 0; c < 3; c++)
                 {
                     int shift = c == 0 ? 0 : c == 1 ? 5 : 11;
@@ -170,6 +182,7 @@ internal sealed partial class Package
                         int k = (int)(indices >> (8 * j + 2 * i) & 3) * 3;
                         if (alpha != null)
                             alpha[dst / 3] = bc3 ? opacity[(int)(alphaIndices >> (12 * j + 3 * i) & 7)] :
+                                bc2 ? (byte)(17 * ((data[p + 2 * j + i / 2] >> (4 * (i & 1))) & 15)) :
                                 (byte)(!four && k == 9 ? 0 : 255);
                         bgr[dst++] = palette[k];
                         bgr[dst++] = palette[k + 1];
