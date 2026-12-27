@@ -16,6 +16,7 @@ internal sealed class Resource
     public PeImage PE;
     internal int Type = -1;
     internal int SourceCount;
+    internal int? SourceTriangles;
     internal Resource Prefab;
     internal string AssetIssue;
     internal Resource Entry;
@@ -23,7 +24,18 @@ internal sealed class Resource
     internal string Library;
     internal bool IsDescription;
     internal int End => Offset + Size;
-    internal bool CanExport => Sha256 != null;
+    internal bool Protected, CanSample;
+    internal string Danger, Check;
+    internal int Priority;
+    internal bool InMetadata => Value("structure")?.StartsWith("Confirmed asset metadata / ", StringComparison.Ordinal) == true;
+    internal string Issue => Error ?? Warning ?? AssetIssue ?? Value("linkIssue") ??
+        (Layer is "record" or "gap" ? Value("scan") : null) ??
+        (Layer == "gap" ? "Range outside the index" :
+         Info.ContainsKey("resourceReferencesPartial") ? "Resource references incomplete" :
+         Info.ContainsKey("assetLinksPartial") ? "Asset links incomplete" :
+         Info.ContainsKey("partialPE") ? "Unconfirmed PE signature" :
+         Kind == "GZIP" && InMetadata ? null : Value("review"));
+    internal bool CanExport => Sha256 != null && !Protected;
     internal string Value(string key) => Info.TryGetValue(key, out var value) ? value?.ToString() : null;
     internal bool NeedsReview => PE != null || Error != null || Warning != null || Kind is "UNKNOWN" or "UNRESOLVED" ||
         Info.ContainsKey("review") || Info.ContainsKey("assessment") || Info.ContainsKey("linkIssue") ||
@@ -32,16 +44,16 @@ internal sealed class Resource
 
 internal sealed partial class Package
 {
-    private const int MaxBytes = 256 * 1024 * 1024;
+    internal const int MaxBytes = 256 * 1024 * 1024;
     private readonly byte[] data;
-    private readonly string source;
+    internal readonly Workshop.Item Origin;
     private int children, candidates, images;
     private bool limited;
     public readonly string Name, Main, Sha256;
     public readonly int Version, DataStart, IndexEnd, HeaderEnd;
     public readonly uint PackageVersion;
     public int Size => data.Length;
-    public string FileName => Path.GetFileName(source);
+    public string FileName => Path.GetFileName(Origin.Name);
     public readonly List<Resource> Records = new();
     public readonly List<Resource> Rows = new();
     public readonly List<string> Warnings = new();
@@ -57,44 +69,29 @@ internal sealed partial class Package
         108 => "ScenarioMetaData", _ => "UNKNOWN"
     };
 
-    private static string Hex(byte[] value) => BitConverter.ToString(value).Replace("-", "").ToLowerInvariant();
+    internal static string Hex(byte[] value) => BitConverter.ToString(value).Replace("-", "").ToLowerInvariant();
 
-    private static void LocalFile(string path, bool input)
+    internal static void LocalFile(string path, bool input)
     {
         if (path.Length < 4 || path[1] != ':' || path[2] != '\\' || path.IndexOf(':', 2) >= 0 ||
             new DriveInfo(path.Substring(0, 3)).DriveType is not (DriveType.Fixed or DriveType.Removable))
             throw new IOException("Select a file on a local drive.");
         for (var dir = Directory.GetParent(path); dir != null; dir = dir.Parent)
-            if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
+            if ((dir.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0)
                 throw new IOException("Select a local directory without redirection.");
         if (input && (File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0)
-            throw new IOException("A regular local copy of the CRP file is required.");
+            throw new IOException("A regular local copy of the source is required.");
     }
 
-    private static FileStream OpenSource(string path)
+    internal static FileStream OpenSource(string path)
     {
         LocalFile(path, true);
         return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
     }
 
-    public static Package Open(string path)
+    internal Package(Workshop.Item origin, byte[] bytes)
     {
-        using var file = OpenSource(path);
-        long size = file.Length;
-        if (size < 6 || size > MaxBytes) throw new InvalidDataException("File is too short or exceeds 256 MiB.");
-        var bytes = new byte[(int)size];
-        for (int p = 0; p < bytes.Length;)
-        {
-            int n = file.Read(bytes, p, bytes.Length - p);
-            if (n == 0) throw new EndOfStreamException();
-            p += n;
-        }
-        return new Package(path, bytes);
-    }
-
-    private Package(string path, byte[] bytes)
-    {
-        source = path;
+        Origin = origin;
         data = bytes;
         var r = new Reader(data, 0, Size);
         if (r.U32() != 0x50415243) throw new InvalidDataException("Missing CRAP header.");
@@ -140,7 +137,7 @@ internal sealed partial class Package
         var gaps = FindGaps();
         using var sha = SHA256.Create();
         using var md5 = MD5.Create();
-        Sha256 = Hex(sha.ComputeHash(data));
+        Sha256 = origin.Sha256;
         long work = 5L * Size + 16777216;
         int descriptions = 32 * 1024 * 1024;
         var json = new JavaScriptSerializer();
@@ -186,6 +183,19 @@ internal sealed partial class Package
             ChargeText(json.Serialize(key).Length + json.Serialize(value).Length + (item.Info.Count == 0 ? 1 : 2));
             item.Info.Add(key, value);
         });
+        var blocked = Rows.Where(r => r.Size > 0 && (r.PE != null || r.Protected ||
+            r.Info.ContainsKey("scan") || r.Type == 51)).OrderBy(r => r.Offset).ToArray();
+        if (blocked.Length != 0)
+        {
+            int next = 0, end = 0;
+            foreach (var row in Rows.Where(r => r.Size > 0).OrderBy(r => r.End))
+            {
+                while (next < blocked.Length && blocked[next].Offset < row.End)
+                    end = Math.Max(end, blocked[next++].End);
+                row.Protected = end > row.Offset;
+                row.CanSample = row.Protected && (row.Index is not int id || Records[id].Error?.Contains("Overlapping") != true);
+            }
+        }
         BuildRelationships();
         int errors = Records.Count(x => x.Error != null);
         if (errors > 0) Warnings.Add($"Range or MD5 errors in {errors} records.");

@@ -139,7 +139,16 @@ internal sealed partial class CiRPer
         {
             var input = ActionButton(caption, Headings);
             input.Anchor = AnchorStyles.Left;
-            input.Enabled = false;
+            input.Click += async (_, _) =>
+            {
+                if (busy) return;
+                if (caption == "Open ZIP") await LoadFile(true);
+                else
+                {
+                    using var chooser = new FolderBrowserDialog { ShowNewFolderButton = false };
+                    if (chooser.ShowDialog(this) == DialogResult.OK) await LoadFile(chooser.SelectedPath);
+                }
+            };
             title.Controls.Add(input, title.Controls.Count, 0);
         }
         layout.Controls.Add(title, 0, 0);
@@ -151,7 +160,7 @@ internal sealed partial class CiRPer
             if (busy || (e.AllowedEffect & DragDropEffects.Copy) == 0 ||
                 e.Data?.GetDataPresent(DataFormats.FileDrop, false) != true) return null;
             return e.Data.GetData(DataFormats.FileDrop, false) is string[] files && files.Length == 1 &&
-                files[0]?.EndsWith(".crp", StringComparison.OrdinalIgnoreCase) == true ? files[0] : null;
+                files[0]?.Length > 3 && files[0][1] == ':' && files[0][2] == '\\' ? files[0] : null;
         }
         void DragCrp(object sender, DragEventArgs e) =>
             e.Effect = DropPath(e) != null ? DragDropEffects.Copy : DragDropEffects.None;
@@ -197,6 +206,10 @@ internal sealed partial class CiRPer
         var split = new SplitContainer { Dock = DockStyle.Fill, Size = new Size(1500, 530),
             SplitterWidth = 6, SplitterDistance = 900, Panel1MinSize = 350, Panel2MinSize = 320, BackColor = Canvas };
         var options = ExportOptions(split.Panel2);
+        var body = new Font(Font.FontFamily, 10);
+        grid.Font = details.Font = body;
+        grid.ColumnHeadersDefaultCellStyle.Font = Font;
+        Disposed += (_, _) => body.Dispose();
         BuildGrid();
         foreach (var control in new Control[] { header, details, search, filter, tools, options }.Concat(grid.Controls.OfType<ScrollBar>()))
             control.HandleCreated += (_, _) => SetWindowTheme(control.Handle, "DarkMode_Explorer", null);
@@ -204,7 +217,7 @@ internal sealed partial class CiRPer
         split.Panel1.Controls.Add(tools);
         tools.Visible = false;
         var invite = new FlowLayoutPanel { Anchor = AnchorStyles.None, AutoSize = true, FlowDirection = FlowDirection.TopDown };
-        invite.Controls.Add(new Label { Text = "Drop a CRP here", AutoSize = true, Anchor = AnchorStyles.None });
+        invite.Controls.Add(new Label { Text = "Drop a CRP, ZIP or asset folder here", AutoSize = true, Anchor = AnchorStyles.None });
         var browse = ActionButton("Open CRP", ReaderBlue);
         browse.Anchor = AnchorStyles.None;
         browse.Click += async (_, _) => { if (!busy) await LoadFile(); };
@@ -234,7 +247,7 @@ internal sealed partial class CiRPer
         detailPage.SizeChanged += (_, _) =>
         {
             sample.Height = Math.Min(256, Math.Max(0, (detailPage.ClientSize.Height - review.Height - technical.Height) / 2));
-            bool compact = detailPage.ClientSize.Width - SystemInformation.VerticalScrollBarWidth < 396 * details.DeviceDpi / 96;
+            bool compact = detailPage.ClientSize.Width - SystemInformation.VerticalScrollBarWidth < 412 * details.DeviceDpi / 96;
             if (compactLinks == compact) return;
             compactLinks = compact;
             if (details.Visible && package != null) Describe();
@@ -280,7 +293,7 @@ internal sealed partial class CiRPer
         }
         zip.Configure(family, tabFont, dismissed.Contains);
         zip.OutputChanged += ToggleOutput;
-        zip.Restore += row => { excluded.Remove(row); manual.Add(row); RebuildSelection(); };
+        zip.Restore += row => { if (row.CanExport && excluded.Remove(row)) { manual.Add(row); RebuildSelection(); } };
         zip.Dismiss += row => { dismissed.Add(row); ShowPlan(); };
         zip.DpiChangedAfterParent += (_, _) => ShowPlan();
         var info = new Label { Dock = DockStyle.Top, Height = 62, AutoEllipsis = true, UseMnemonic = false };
@@ -291,6 +304,18 @@ internal sealed partial class CiRPer
         preview.Controls.Add(picture);
         preview.Controls.Add(info);
         split.Panel2.Controls.AddRange(new Control[] { detailPage, zip, preview, tabs, materialChoice, options });
+        back.Dock = DockStyle.Left;
+        back.Visible = saveBin.Visible = false;
+        back.ForeColor = Accent;
+        back.Click += (_, _) => FolderMode(true);
+        saveBin.Dock = DockStyle.Right;
+        saveBin.ForeColor = Canvas;
+        saveBin.Click += async (_, _) => await SaveSample();
+        summaryBar.Controls.AddRange(new Control[] { back, saveBin });
+        header.BringToFront();
+        folder = new FolderView(split, summaryBar, grid, tabFont);
+        folder.Inspect += async target => await LoadFile(null, target);
+        folder.SelectionChanged += SampleButton;
         layout.Controls.Add(split, 0, 2);
         layout.Controls.Add(status, 0, 3);
         Controls.Add(layout);

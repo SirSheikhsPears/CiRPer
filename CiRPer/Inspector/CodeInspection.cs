@@ -19,6 +19,11 @@ internal sealed class CodeInspection
     internal List<(string Source, string Target, bool Interface)> Api;
     internal int ApiCount;
     internal string ApiIssue;
+    internal string Identity, GameApi, GraphIssue;
+    internal (string Key, string Example)[] Dependencies;
+    internal readonly Dictionary<string, int> AiTypes = new();
+    internal readonly Dictionary<int, (int Size, string Name)> Embedded = new();
+    internal readonly HashSet<string> Hints = new(StringComparer.OrdinalIgnoreCase);
 
     // Only the framework opcode catalogue is reflected. No type from the image is loaded.
     private static readonly Dictionary<int, OpCode> Opcodes = new();
@@ -201,7 +206,7 @@ internal sealed class CodeInspection
 
     internal static CodeInspection Inspect(byte[] data, int start, string assembly, long[] rows, int[] widths,
         long[] offsets, int str, int blob, Dictionary<string, (long Begin, long End)> streams,
-        Func<long, long, long> map, bool ilOnly, string library)
+        Func<long, long, long> map, bool ilOnly, string library, long cor)
     {
         var result = new CodeInspection();
         int methods = 0, constructors = 0, instructions = 0, sites = 0, declarations = 0;
@@ -209,7 +214,7 @@ internal sealed class CodeInspection
         var names = new Dictionary<int, string>();
         var utf8 = new UTF8Encoding(false, true);
         var utf16 = new UnicodeEncoding(false, false, true);
-        var references = new Dictionary<int, (string Type, string Scope)>();
+        var references = new Dictionary<int, (string Type, string Scope, int Rid)>();
         var imports = new Dictionary<int, string>();
         var callers = new Dictionary<int, (int Method, int Offset, string Op)>();
         int referenceBudget = 131072;
@@ -289,12 +294,13 @@ internal sealed class CodeInspection
             string name = Name(r), ns = Name(r, true);
             return ns.Length == 0 ? name : ns + "." + name;
         }
-        (string Type, string Scope) Reference(int id, int depth = 0)
+        (string Type, string Scope, int Rid) Reference(int id, int depth = 0)
         {
             Limit(depth < 8);
             if (references.TryGetValue(id, out var cached)) return cached;
             var row = Row(1, id);
             int scope = Index(row, widths[1] - 2 * str);
+            int rid = scope >> 2;
             string simple = Name(row), ns = Name(row, true), scopeName;
             string type = ns.Length == 0 ? simple : ns + "." + simple;
             if ((scope & 3) == 3)
@@ -302,6 +308,7 @@ internal sealed class CodeInspection
                 var parent = Reference(scope >> 2, depth + 1);
                 type = parent.Type + "+" + type;
                 scopeName = parent.Scope;
+                rid = parent.Rid;
             }
             else
             {
@@ -311,7 +318,7 @@ internal sealed class CodeInspection
                 scopeName = Name(reference);
             }
             Limit(type.Length <= 512 && (referenceBudget -= type.Length + scopeName.Length) >= 0);
-            return references[id] = (type, simple.IndexOf('.') >= 0 ? "?" : scopeName);
+            return references[id] = (type, simple.IndexOf('.') >= 0 ? "?" : scopeName, rid);
         }
 
         // Only decode the small signature subset needed by the supported calls.
@@ -935,7 +942,7 @@ internal sealed class CodeInspection
                 @"\A([\w. -]{1,256})(?:, Version=\d+(?:\.\d+){3}, Culture=[\w-]+, PublicKeyToken=(?:null|[\da-fA-F]{16}))?\z").Groups[1].Value;
             if (scope is "" or "mscorlib" or "netstandard" or "System" or "UnityEngine" or "Assembly-CSharp" or "ColossalManaged" ||
                 scope.StartsWith("System.", StringComparison.Ordinal) || scope.StartsWith("UnityEngine.", StringComparison.Ordinal))
-                return result;
+                return ReadGraph();
             int width = widths[9] - 2;
             void Link(int id, Reader row, bool contract)
             {
@@ -994,6 +1001,144 @@ internal sealed class CodeInspection
                     ? " API inspection limit reached." : " API table read stopped.")).TrimStart();
             }
         }
-        return result;
+        return ReadGraph();
+
+        CodeInspection ReadGraph()
+        {
+            // Independent of the IL budget and of E256 presentation.
+            heapBudget = referenceBudget = 131072;
+            string Identity(Reader row, bool definition)
+            {
+                if (definition) row.Skip(4);
+                string version = $"{row.U16()}.{row.U16()}.{row.U16()}.{row.U16()}";
+                uint flags = row.U32();
+                int key = Index(row, blob);
+                string name = Name(row), culture = Name(row, true);
+                Check((flags & 0xF00) == 0 && !name.Contains(",") && !culture.Contains(","));
+                string token = "null";
+                if (key != 0)
+                {
+                    var value = Entry(key, "#Blob", out int at);
+                    byte[] hash;
+                    if ((flags & 1) != 0)
+                    {
+                        using var sha = System.Security.Cryptography.SHA1.Create();
+                        hash = sha.ComputeHash(data, at, value.Length);
+                        Array.Reverse(hash);
+                    }
+                    else
+                    {
+                        Check(!definition && value.Length == 8);
+                        hash = new byte[8];
+                        Buffer.BlockCopy(data, at, hash, 0, 8);
+                    }
+                    token = BitConverter.ToString(hash, 0, 8).Replace("-", "").ToLowerInvariant();
+                }
+                else Check((flags & 1) == 0);
+                return $"{name}, Version={version}, Culture={(culture == "" ? "neutral" : culture)}, PublicKeyToken={token}";
+            }
+            void TypeUse(int rid, string via)
+            {
+                var t = Reference(rid);
+                Check(t.Scope != "?");
+                ref var reference = ref result.Dependencies[t.Rid - 1];
+                bool game = (t.Scope switch
+                {
+                    "ICities" =>
+                        t.Type is "ICities.IUserMod" or "ICities.ILoadingExtension" or "ICities.IAssetDataExtension" or
+                            "ICities.LoadingExtensionBase" or "ICities.AssetDataExtensionBase",
+                    "ColossalManaged" =>
+                        t.Type == "ColossalFramework.Plugins.PluginManager",
+                    "Assembly-CSharp" =>
+                        t.Type is "NetInfo" or "NetAI" or "NetSegment" or "NetNode" or "BuildingInfo" or "BuildingAI" or
+                            "VehicleInfo" or "PropInfo" or "SimulationManager" or "PrefabInfo" or "CustomAssetMetaData",
+                    _ => false
+                }) && reference.Key.EndsWith(", Culture=neutral, PublicKeyToken=null", StringComparison.Ordinal);
+                if (reference.Example == null || game && (result.GameApi == null || via != null))
+                    reference.Example = $"{via}TypeRef #{rid} {t.Type}";
+                if (game && (result.GameApi == null || via != null))
+                    result.GameApi = $"{reference.Example} → {reference.Key}";
+            }
+            try
+            {
+                result.Identity = Identity(Row(32, 1), true);
+                result.Dependencies = new (string, string)[(int)rows[35]];
+                for (int i = 0; i < result.Dependencies.Length; i++)
+                    result.Dependencies[i].Key = Identity(Row(35, i + 1), false);
+                Limit(rows[1] <= 4096 && rows[2] <= 2048 && rows[9] <= 4096);
+                for (int i = 1; i <= rows[1]; i++) TypeUse(i, null);
+                int typeWidth = widths[9] - 2;
+                for (int i = 2; i <= rows[2]; i++)
+                {
+                    var definition = Row(2, i);
+                    uint flags = definition.U32();
+                    string simple = Name(definition), ns = Name(definition, true);
+                    string type = ns.Length == 0 ? simple : ns + "." + simple;
+                    if ((flags & 7) < 2 && type.EndsWith("AI", StringComparison.Ordinal))
+                        result.AiTypes[type] = result.AiTypes.ContainsKey(type) || (flags & 0x20) != 0 ||
+                            simple.IndexOf('.') >= 0 || type.IndexOf('+') >= 0 ? 0 : i;
+                    int parent = Index(definition, typeWidth);
+                    if ((parent & 3) == 1) TypeUse(parent >> 2, $"TypeDef #{i} {type} extends ");
+                }
+                for (int i = 1; i <= rows[9]; i++)
+                {
+                    var row = Row(9, i);
+                    int id = row.U16(), target = Index(row, typeWidth);
+                    Check(id > 1 && id <= rows[2]);
+                    if ((target & 3) == 1)
+                    {
+                        var owner = Row(2, id);
+                        if ((owner.U32() & 0x20) == 0)
+                            TypeUse(target >> 2, $"TypeDef #{id} {TypeName(owner)} implements ");
+                    }
+                }
+                Limit(rows[40] <= 1024 && rows[26] <= 512);
+                var directory = Part(cor + 24, 8);
+                long rva = directory.U32(), length = directory.U32();
+                long first = length == 0 ? 0 : map(rva, length);
+                for (int i = 1; i <= rows[40]; i++)
+                {
+                    var row = Row(40, i);
+                    long offset = row.U32();
+                    row.Skip(4);
+                    string name = Name(row);
+                    if (Index(row, row.Remaining) != 0) continue;
+                    Check(offset + 4 <= length);
+                    int size = Part(first + offset, 4).I32();
+                    Check(size >= 0 && offset + 4 + size <= length);
+                    int at = checked(start + (int)(first + offset + 4));
+                    if (size >= 64 && data[at] == 'M' && data[at + 1] == 'Z')
+                        result.Embedded.Add(at, (size, name));
+                }
+                for (int i = 1; i <= rows[26]; i++)
+                {
+                    string module = Name(Row(26, i));
+                    if (module.IndexOfAny(new[] { '/', '\\', ':' }) < 0) result.Hints.Add("ModuleRef " + module);
+                }
+                if (streams.TryGetValue("#US", out var us))
+                {
+                    Limit(us.End - us.Begin <= 262144);
+                    var strings = Part(us.Begin, us.End - us.Begin);
+                    while (strings.Remaining != 0)
+                    {
+                        int n = Compressed(strings);
+                        int at = strings.Skip(n);
+                        if (n is < 11 or > 513 || (n & 1) == 0) continue;
+                        string value = utf16.GetString(data, start + (int)us.Begin + at, n - 1);
+                        if (value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                            value.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Limit(result.Hints.Count < 1024);
+                            result.Hints.Add("#US " + value);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) when (DataError(ex) || ex is System.Security.Cryptography.CryptographicException)
+            {
+                result.GraphIssue = ex is InvalidOperationException ? "Dependency reader limit." : "Incomplete dependency metadata.";
+            }
+            return result;
+        }
     }
 }

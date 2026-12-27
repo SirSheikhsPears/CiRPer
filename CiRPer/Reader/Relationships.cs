@@ -131,25 +131,23 @@ internal sealed partial class Package
             }
     }
 
-    private void PlanMaps(ZipPlan plan, HashSet<Resource> loose, ZipPlan previous, int choice,
-        HashSet<string> uncheckedFiles)
+    private static string ModelStem(Resource mesh, bool lod, Dictionary<Resource, Resource> roots)
     {
-        var roots = plan.Pairs?.Where(p => p.Detail.HasValue && p.Lod.HasValue &&
-                plan.Paths.ContainsKey(Records[p.Detail.Value]) && plan.Paths.ContainsKey(Records[p.Lod.Value]))
-            .GroupBy(p => p.Lod.Value).ToDictionary(g => g.Key, g =>
-                g.All(p => p.Detail == g.First().Detail) ? g.First().Detail : null);
-        var details = roots == null ? null : new HashSet<int?>(roots.Values);
+        var root = lod && roots != null && roots.TryGetValue(mesh, out var detail) ? detail : mesh;
+        string name = (roots == null ? mesh.Value("name") ?? "" : ObjectName(root)).TrimEnd();
+        if (lod && root == mesh && name.Length > 3 && name.EndsWith("LOD", StringComparison.OrdinalIgnoreCase) &&
+            !char.IsLetterOrDigit(name[name.Length - 4]))
+            name = name.Substring(0, name.Length - 4);
+        if (roots == null) return Stem(name, $"Model-{mesh.Index}");
+        return Stem(name, "Model") + "-m" + root.Index;
+    }
+
+    private void PlanMaps(ZipPlan plan, Dictionary<Resource, Resource> roots, HashSet<Resource> loose,
+        ZipPlan previous, int choice, HashSet<string> uncheckedFiles)
+    {
+        var details = roots == null ? null : new HashSet<Resource>(roots.Values);
         var uses = new List<(int Rank, Resource Material, Resource Mesh, string Role, string Stem,
             string Mask, Resource Main, Resource Xys, Resource Packed, string Family)>();
-
-        static string MapStem(string name, bool lod, string fallback)
-        {
-            name = name.TrimEnd();
-            if (lod && name.Length > 3 && name.EndsWith("LOD", StringComparison.OrdinalIgnoreCase) &&
-                !char.IsLetterOrDigit(name[name.Length - 4]))
-                name = name.Substring(0, name.Length - 4);
-            return Stem(name, fallback);
-        }
 
         ILookup<(string, int), Resource> substitutes = null;
         static string Decision(string family, string role, string mask, string property, char c, bool xy) =>
@@ -203,7 +201,9 @@ internal sealed partial class Package
                 {
                     var prior = previous?.Choices;
                     plan.Choices = prior != null && prior.SequenceEqual(options) ? prior : options;
-                    if (plan.Choices != prior)
+                    if (previous?.PausedChoice is DdsChoice saved)
+                        choice = Array.IndexOf(options, saved);
+                    else if (plan.Choices != prior)
                         choice = prior != null && choice >= 0 && choice < prior.Length ? Array.IndexOf(options, prior[choice]) : -1;
                     plan.Choice = choice;
                 }
@@ -297,6 +297,7 @@ internal sealed partial class Package
                     substitutes ??= plan.Originals.Where(r => r.Kind == "DDS" && ImageSuffix(r) == ".dds")
                         .ToLookup(r => (r.Sha256, r.Size));
                     var other = substitutes[(image.Sha256, image.Size)].FirstOrDefault();
+                    (plan.ExclusionNotes ??= new()).Add(plan.MapNotes.Count, (image, other));
                     if (other == null)
                     {
                         (missing ??= new()).Add((image, property));
@@ -325,7 +326,7 @@ internal sealed partial class Package
                 if (uses.Any(u => u.Family == family && u.Mask == mask && u.Role == (context.Role ?? "unspecified")))
                     continue;
                 string name = context.Mesh == null ? $"Material-{material.Index}" :
-                    MapStem(context.Mesh.Value("name") ?? "", context.Role == "LOD", $"Model-{context.Mesh.Index}");
+                    ModelStem(context.Mesh, context.Role == "LOD", plan.Paths.ContainsKey(context.Mesh) ? roots : null);
                 uses.Add((3, material, context.Mesh, context.Role ?? "unspecified", name, mask, main, xys, packed, family));
                 continue;
             }
@@ -340,20 +341,15 @@ internal sealed partial class Package
                     foreach (var (image, property) in missing)
                         foreach (var (c, xy) in Outputs(image, property, null))
                             if (!uncheckedFiles.Contains(Decision(family, role, mask, property, c, xy)))
-                                plan.Gap(image, c != 'n' ? "_" + c : xy ? "_n Z = f(X,Y)" : "_n Z = 1", mesh);
+                                plan.Gap(image, c != 'n' ? "_" + c : xy ? "_n Z = f(X,Y)" :
+                                    plan.CalculateZ ? "_n Z = 1" : "_n", mesh);
                 if (empty) continue;
                 int rank = 2;
                 string stem = $"Material-{material.Index}";
                 if (mesh != null && role != "unspecified")
                 {
-                    var root = mesh;
-                    rank = role == "DETAIL" && details.Contains(mesh.Index) ? 0 : 1;
-                    if (role == "LOD" && roots.TryGetValue(mesh.Index.Value, out int? id))
-                    {
-                        if (id.HasValue) { root = Records[id.Value]; rank = 0; }
-                        else plan.MapNotes.Add($"Mesh #{mesh.Index} · Multiple DETAIL partners. Match names manually.");
-                    }
-                    stem = MapStem(ObjectName(root), role == "LOD" && root == mesh, "Model") + "-m" + root.Index;
+                    rank = (role == "LOD" ? roots.ContainsKey(mesh) : details.Contains(mesh)) ? 0 : 1;
+                    stem = ModelStem(mesh, role == "LOD", roots);
                 }
                 uses.Add((rank, material, mesh, role, stem, mask, main, xys, packed, family));
             }
@@ -403,7 +399,7 @@ internal sealed partial class Package
         foreach (var mesh in manual.Where(r => r.Type == 4))
             if (relationships.TryGetValue(mesh, out var uses))
                 foreach (var use in uses)
-                    if (use.Property == null && use.Material != null && !excluded.Contains(use.Material))
+                    if (use.Property == null && use.Material?.CanExport == true && !excluded.Contains(use.Material))
                         selected.Add(use.Material);
         foreach (var material in selected.Where(r => r.Type == 2).ToArray())
             if (relationships.TryGetValue(material, out var links))
@@ -470,7 +466,7 @@ internal sealed partial class Package
         foreach (var image in Rows.Where(r => r.Layer == "file" && r.Index.HasValue &&
             r.Kind is "DDS" or "PNG" or "JPEG" or "GIF" or "BMP" or "WEBP"))
         {
-            if (image.CanExport && CandidateImageSuffix(image) != null && CompleteImage(image, out string format))
+            if (image.CanExport && CandidateImageSuffix(image) != null && CompleteImage(data, image, out string format, out _))
                 imageFormats.Add(image, format);
             if (image.Value("context") is not ("UnityEngine.Texture2D" or "ColossalFramework.Importers.Image")) continue;
             int id = image.Index.Value;

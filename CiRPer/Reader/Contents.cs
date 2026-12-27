@@ -12,9 +12,8 @@ internal sealed partial class Package
     private static readonly string[] RoadBuilderNames =
         { "AnyStopFlag", "MarkingTransitionFlag", "HighCurbFlag", "StepBackwardFlag", "StepForwardFlag", "IsTailNodeFlag" };
 
-    private string Signature(Resource block)
+    internal static string Signature(byte[] data, int p, int n)
     {
-        int p = block.Offset, n = block.Size;
         string head = Latin1.GetString(data, p, Math.Min(12, n));
         bool Has(string prefix) => head.StartsWith(prefix, StringComparison.Ordinal);
         uint Word(int at) => BitConverter.ToUInt32(data, p + at);
@@ -141,6 +140,247 @@ internal sealed partial class Package
         }
     }
 
+    // Only the requested record is revisited. Native owns all field boundaries.
+    internal void DescribeFields(Resource row, Action<string, string> write)
+    {
+        var record = Records[row.Index.Value];
+        int budget = 65536, lines = 1024;
+        void Add(string label, string value)
+        {
+            if (budget <= 0) return;
+            budget -= label.Length + value.Length + 2;
+            if (--lines < 0 || budget <= 0)
+            {
+                write("Display limit", "Remaining entries omitted.");
+                budget = 0;
+            }
+            else write(label, value);
+        }
+
+        string root = record.Value("root");
+        if (record.Info.ContainsKey("dictionary"))
+        {
+            Add($"#{record.Index} · m_AssetData", $"Dictionary<string,byte[]> · {record.Value("keys")} keys");
+            Add("Metadata source", record.SourceCount > 1 ? $"Multiple sources ({record.SourceCount})" :
+                record.Value("linkedBy") ?? "Unresolved");
+            if (record.Warning != null) Add("Partial read", record.Warning);
+            if (record.Value("keys") != "0") Add("Attribution", "See individual blocks for API evidence. A key alone does not establish a dependency.");
+            foreach (var block in Rows.Where(b => b.Index == record.Index && b.Entry == null && b.Info.ContainsKey("valueRange")))
+            {
+                if (budget <= 0) break;
+                string owner = string.IsNullOrEmpty(block.Library) ? "owner unresolved" : "declared library " + block.Library;
+                Add(block.Value("sourceBlock") ?? block.Name, $"{block.Size} B · {block.Kind} · {block.Value("valueRange")} · {owner}");
+            }
+            return;
+        }
+        if (!record.CanExport || record.Error != null)
+        {
+            Add("Fields unavailable", record.Protected ? "Protected record" : "Unverified record");
+            return;
+        }
+
+        var numbers = record.IsDescription ? new Dictionary<string, string>() : null;
+        ILookup<string, Resource> sums = null, names = null;
+        ILookup<int?, Resource> components = null;
+        string Reference(string type, string key, string value)
+        {
+            bool asset = type == "ColossalFramework.Packaging.Package+Asset";
+            bool gen = type.EndsWith("InfoGen", StringComparison.Ordinal);
+            int kind = Array.IndexOf(ResourceRoots, type);
+            if (type is "NetInfo" or "BuildingInfo" or "TreeInfo" or "VehicleInfo" or "PropInfo" or "CitizenInfo")
+            {
+                if (value.Length == 0) return "(empty reference)";
+                names ??= Records.ToLookup(t => t.Name, StringComparer.Ordinal);
+                components ??= Rows.Where(c => c.Kind == "COMPONENT").ToLookup(c => c.Index);
+                var local = names[value].FirstOrDefault();
+                return Version >= 3 && names[value].Count() == 1 && Valid(local, 1) && local.Warning == null &&
+                    components[local.Index].Count(c => c.Name == type) == 1
+                    ? $"{value} → #{local.Index} · local name" : value + " → unresolved locally";
+            }
+            if (!asset && !gen && kind < 1) return value.Length == 0 ? "(empty string)" : value;
+            if (value.Length == 0) return "(empty reference)";
+            if (Version < 3 || value.Length != 32) return value + " → unresolved";
+            sums ??= Records.ToLookup(t => t.Value("stored"), StringComparer.OrdinalIgnoreCase);
+            names ??= Records.ToLookup(t => t.Name, StringComparer.Ordinal);
+            var target = sums[value].FirstOrDefault();
+            if (target == null || sums[value].Count() != 1 || names[target.Name].Count() != 1 ||
+                target.Value("stored") != value || target.Error != null || target.Warning != null ||
+                (gen && (target.Type != 1 || target.Value("root") != type)) ||
+                (kind > 0 && !Valid(target, kind)) ||
+                (asset && root == "CustomAssetMetaData" && (key switch
+                {
+                    "assetRef" => record.Prefab != target,
+                    "userDataRef" => record.Value("target") != "#" + target.Index,
+                    "imageRef" or "steamPreviewRef" => record.Info.ContainsKey(key + "Invalid") ||
+                        target.Type != 3 || target.Value("root") != "ColossalFramework.Importers.Image",
+                    _ => false
+                }))) return value + " → unresolved";
+            return $"{value} → #{target.Index} · {target.Kind}";
+        }
+
+        void Field(int offset, string owner, int index, string key, string type, int start, int size, string literal)
+        {
+            if (budget <= 0 || row != record && record.Offset + offset != row.Offset) return;
+            if (index < 0)
+            {
+                Add($"#{record.Index} +{offset} · {owner}", $"{size} field slots");
+                return;
+            }
+            if (type == null)
+            {
+                Add($"[{index}]", "Explicit null · no field name");
+                return;
+            }
+            string label = $"[{index}] {key}";
+            bool measure = numbers != null && key is ("triangles" or "lodTriangles" or "textureWidth" or
+                "textureHeight" or "lodTextureWidth" or "lodTextureHeight");
+            if (measure && (type != "System.Int32" || numbers.ContainsKey(key))) numbers[key] = null;
+            if (literal != null)
+            {
+                Add(label, type + " · " + Reference(type, key, literal));
+                return;
+            }
+            var value = new Reader(data, record.Offset + start, size);
+            if (type.EndsWith("[]", StringComparison.Ordinal) || type == "Dictionary<string,byte[]>")
+            {
+                int count = value.I32();
+                bool mods = type == "ModInfo[]";
+                string note = mods ? " · recorded list only, dependencies unverified" : "";
+                Add(label, $"{type} · count {count} · {size} B at +{start}" + note);
+                if (count == 0) return;
+                string element = type.Substring(0, type.Length - 2);
+                if (!mods && element is not ("System.String" or "System.Boolean" or "System.Int32" or "System.Single" or
+                    "UnityEngine.Vector2" or "UnityEngine.Vector3" or "UnityEngine.Vector4" or "UnityEngine.Quaternion" or
+                    "UnityEngine.Color" or "UnityEngine.Matrix4x4"))
+                {
+                    Add("Elements", "Summary only · see available links and blocks.");
+                    return;
+                }
+                for (int j = 0; j < Math.Min(count, 256) && budget > 0; j++)
+                {
+                    string item = mods ? $"{value.Str(4096)} · ID {unchecked((ulong)value.I64())}" : Scalar(element, value);
+                    Add($"{key}[{j}]", item);
+                }
+                if (count > 256) Add("List limit", $"First 256 of {count} · {count - 256} omitted");
+                return;
+            }
+            string scalar = Scalar(type, value);
+            if (measure && !numbers.ContainsKey(key)) numbers.Add(key, scalar);
+            Add(label, type + " · " + scalar);
+        }
+
+        string Scalar(string type, Reader value)
+        {
+            string Real() => value.F32().ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+            switch (type)
+            {
+                case "System.String": return "\"" + value.Str(4096) + "\"";
+                case "System.Boolean": return value.U8() switch { 0 => "false", 1 => "true", _ => "invalid Boolean" };
+                case "System.Byte" or "DistrictPark+ParkType": return value.U8().ToString();
+                case "System.SByte": return unchecked((sbyte)value.U8()).ToString();
+                case "System.Int16": return unchecked((short)value.U16()).ToString();
+                case "System.UInt16": return value.U16().ToString();
+                case "System.Int32": return value.I32().ToString();
+                case "System.UInt32": return value.U32().ToString();
+                case "System.Int64": return value.I64().ToString();
+                case "System.UInt64": return unchecked((ulong)value.I64()).ToString();
+                case "System.Single": return Real();
+                case "UnityEngine.Vector2" or "UnityEngine.Vector3" or "UnityEngine.Vector4" or
+                     "UnityEngine.Color" or "UnityEngine.Quaternion" or "UnityEngine.Matrix4x4":
+                    int width = type switch { "UnityEngine.Vector2" => 2, "UnityEngine.Vector3" => 3,
+                        "UnityEngine.Matrix4x4" => 16, _ => 4 };
+                    return "(" + string.Join(", ", Enumerable.Range(0, width).Select(_ => Real())) + ")";
+                case "UnityEngine.Texture2D": return $"{value.I32()} bytes";
+                case "ColossalFramework.UI.UITextureAtlas": return $"{value.Str(1024)} · {value.Length} B";
+                case "MessageInfo": return string.Join(" · ", Enumerable.Range(0, 4).Select(_ => "\"" + value.Str(4096) + "\""));
+                case "CustomAssetMetaData+Type": return $"{value.I32()} · {record.Value("assetType")}";
+                default: return value.Length == 4 ? $"{value.I32()} (raw)" : $"{value.Length} B · unresolved";
+            }
+        }
+
+        void Links(int offset, int length, string kind, string owner, Dictionary<string, object> info)
+        {
+            if (kind != "COMPONENT" || budget <= 0 || row != record && record.Offset + offset != row.Offset) return;
+            if (info.TryGetValue("mesh", out var mesh))
+                Add($"#{record.Index} · {owner}", Reference("UnityEngine.Mesh", "", (string)mesh));
+            if (info.TryGetValue("resourceReferences", out var refs))
+                foreach (var a in (List<string[]>)refs)
+                {
+                    if (budget <= 0) break;
+                    if (a[0] == "renderer") Add(a[1], Reference("UnityEngine.Material", "", a[2]));
+                    if (a[0] != "model") continue;
+                    for (int i = 2; i < 6; i++)
+                    {
+                        string target = i % 2 == 0 ? "Mesh" : "Material";
+                        Add(a[1] + (i < 4 ? " DETAIL " : " LOD ") + target, Reference("UnityEngine." + target, "", a[i]));
+                    }
+                }
+            if (info.TryGetValue("assetLinks", out var assets))
+                foreach (var a in (List<string[]>)assets)
+                {
+                    if (budget <= 0) break;
+                    Add(a[0], a[0] == "trailer" ? Reference("VehicleInfo", "", a[1]) : string.Join(" · ", a.Skip(1)));
+                }
+        }
+
+        Native.Inspect(new Reader(data, record.Offset, record.Size), Version, Links, out _, out _, Field);
+        if (record.Warning != null) Add("Partial read", record.Warning);
+        else if (budget > 0) Add("Field scope", "Unlisted names are absent from the decoded field tables. Null slots have no names.");
+        if (record.Info.ContainsKey("resourceReferencesPartial") || record.Info.ContainsKey("assetLinksPartial"))
+            Add("Links", "Partial · invalid, repeated or limited references.");
+        if (numbers != null && budget > 0)
+            CompareModels(record, numbers, Add);
+    }
+
+    private void CompareModels(Resource metadata, Dictionary<string, string> numbers, Action<string, string> write)
+    {
+        if (metadata.Prefab is not Resource prefab || relationshipLimited)
+        {
+            write("Model comparison", "Unresolved prefab or relationship limit.");
+            return;
+        }
+        var sources = new HashSet<int>(lodObjects.Where(pair => pair.Detail == prefab.Index).Select(pair => pair.Lod))
+            { prefab.Index.Value };
+        var uses = relationships.Where(p => p.Key.Type == 4).SelectMany(p => p.Value)
+            .Where(b => b.Model.Source is int id && sources.Contains(id) && b.Model.Role != null);
+        write($"Stored #{metadata.Index}", "Linked source values by use · before OBJ conversion · Slot = CiRPer binding index");
+        int shown = 0;
+        foreach (var b in uses)
+        {
+            if (++shown > 256) { write("Display limit", "Additional model links omitted."); break; }
+            bool lod = b.Model.Role == "LOD";
+            bool comparable = true;
+            string Number(string key)
+            {
+                bool present = numbers.TryGetValue(key, out string value);
+                if (value != null) return value;
+                comparable = false;
+                return present ? "invalid or repeated" : "absent";
+            }
+            string stored, actual, source = $"#{b.Model.Source} · {b.Model.Part} · {b.Model.Role}";
+            if (b.Model.Slot is int slot) source += $" · Slot {slot}";
+            if (b.Material != null) source += $" · Material #{b.Material.Index}";
+            if (b.Property == null)
+            {
+                stored = Number(lod ? "lodTriangles" : "triangles");
+                actual = b.Mesh.SourceTriangles?.ToString();
+                source += $" · Mesh #{b.Mesh.Index} · triangles";
+            }
+            else
+            {
+                stored = Number(lod ? "lodTextureWidth" : "textureWidth") + " × " +
+                    Number(lod ? "lodTextureHeight" : "textureHeight") + " px";
+                var image = b.Texture == null ? null : TextureImage(b.Texture);
+                actual = image != null && imageFormats.ContainsKey(image) ? ImageInfo(image).Resolution : null;
+                source += $" → {b.Property} " +
+                    (b.Texture == null ? b.Missing : $"#{b.Texture.Index}");
+            }
+            bool differs = comparable && actual != null && stored != actual;
+            write(stored, $"{actual ?? "unresolved"} · {source}" + (differs ? " · differs" : ""));
+        }
+        if (shown == 0) write("Model comparison", "No confirmed model roles.");
+    }
+
     private List<Resource> Contents(Resource owner)
     {
         var parts = new List<Resource>();
@@ -164,7 +404,7 @@ internal sealed partial class Package
 
         if (owner.Type is >= 1 and <= 4 or >= 100)
         {
-            var info = Native.Inspect(new Reader(data, owner.Offset, owner.Size), Version, Emit, out owner.IsDescription);
+            var info = Native.Inspect(new Reader(data, owner.Offset, owner.Size), Version, Emit, out owner.IsDescription, out owner.SourceTriangles);
             foreach (var pair in info) owner.Info[pair.Key] = pair.Value;
             owner.Warning = owner.Value("warning");
             if (info.ContainsKey("unsupportedField") && Valid(owner, 1))
@@ -186,7 +426,7 @@ internal sealed partial class Package
             Info = { ["context"] = owner.Kind } };
         void Examine(Resource block, Resource parent = null)
         {
-            block.Kind = Signature(block);
+            block.Kind = Signature(data, block.Offset, block.Size);
             if (block != whole && owner.Info.ContainsKey("dictionary"))
             {
                 var value = parent ?? block;
@@ -239,7 +479,7 @@ internal sealed partial class Package
         if (slots.Count > 0)
             foreach (var slot in slots) Examine(slot);
         else if (owner.Index == null || owner.Type is 51 or 52 or 53 || owner.Kind == "UNKNOWN" ||
-                 owner.Warning != null || Signature(whole) != "UNKNOWN") Examine(whole);
+                 owner.Warning != null || Signature(data, whole.Offset, whole.Size) != "UNKNOWN") Examine(whole);
 
         // A damaged NRBF stream must not borrow bytes from the next metadata key.
         // Slots and byte arrays are emitted in stream order, without overlaps.
@@ -272,6 +512,7 @@ internal sealed partial class Package
             {
                 if (signature)
                 {
+                    (block == whole ? owner : block).Protected = true;
                     owner.Info["partialPE"] = p;
                     block.Info["partialPE"] = p;
                     if (slot != null && slot.Offset <= p) slot.Info["partialPE"] = p;
@@ -283,6 +524,9 @@ internal sealed partial class Package
             var row = new Resource { Name = pe.Name ?? block.Name, Layer = "file", Offset = p, Size = pe.Size,
                 Entry = block.Entry ?? (slot == block ? slot : null), Bytes = block.Bytes,
                 Kind = pe.Kind, PE = pe, Warning = pe.Warning, Info = new Dictionary<string, object>(block.Info) };
+            row.Danger = ImageConflict(data, block.Kind, block.Offset, block.Size, block.Name, p);
+            if (row.Danger == null && p == owner.Offset)
+                row.Danger = ImageConflict(data, owner.Kind, owner.Offset, owner.Size, owner.Name, p);
             // Do not copy findings about a different image in the enclosing block.
             row.Info.Remove("partialPE");
             row.Info.Remove("containsPE");
@@ -295,6 +539,7 @@ internal sealed partial class Package
                 block.Layer = row.Layer;
                 block.Kind = row.Kind;
                 block.PE = pe;
+                block.Danger = row.Danger;
                 block.Info = row.Info;
                 block.Warning = row.Warning;
             }

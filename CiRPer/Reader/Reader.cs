@@ -35,6 +35,7 @@ internal sealed class Reader
     public byte U8() => data[start + Skip(1)];
     public ushort U16() => BitConverter.ToUInt16(data, start + Skip(2));
     public int I32() => BitConverter.ToInt32(data, start + Skip(4));
+    internal float F32() => BitConverter.ToSingle(data, start + Skip(4));
     public uint U32() => BitConverter.ToUInt32(data, start + Skip(4));
     public long I64() => BitConverter.ToInt64(data, start + Skip(8));
 

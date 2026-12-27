@@ -221,7 +221,7 @@ internal sealed class PeImage
             image.Mvid = new Guid(mvid).ToString("D");
             image.References = references;
             image.Code = CodeInspection.Inspect(bytes, start, name, rows, widths, offsets, str, blob,
-                streams, Map, (U32(cor + 16) & 1) != 0, image.Size == available ? library : null);
+                streams, Map, (U32(cor + 16) & 1) != 0, image.Size == available ? library : null, cor);
             // Optional original filename. It must never become an export path.
             if (ReadIndex(offsets[0] + 2, str) != 0)
                 image.ModuleName = NameAt(offsets[0] + 2);

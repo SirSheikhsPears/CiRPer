@@ -10,19 +10,40 @@ internal sealed partial class CiRPer
     internal static readonly Color Canvas = ColorTranslator.FromHtml("#131415");
     internal static readonly Color Surface = ColorTranslator.FromHtml("#222527");
     internal static readonly Color Headings = ColorTranslator.FromHtml("#2C2F31");
-    private static readonly Color Accent = ColorTranslator.FromHtml("#87DFCF");
+    internal static readonly Color Accent = ColorTranslator.FromHtml("#87DFCF");
     internal static readonly Color ReaderBlue = ColorTranslator.FromHtml("#72B6EF");
     internal static readonly Color Primary = ColorTranslator.FromHtml("#EEEEEE");
-    private static readonly Color Secondary = ColorTranslator.FromHtml("#AAAAAA");
+    internal static readonly Color Secondary = ColorTranslator.FromHtml("#AAAAAA");
     internal static readonly Color ZipAccent = ColorTranslator.FromHtml("#8DDFCF");
     internal static readonly Color ZipMuted = ColorTranslator.FromHtml("#B0BAC1");
     internal static readonly Color ZipWhite = ColorTranslator.FromHtml("#F1F4F5");
-    private static readonly Color Teal = ColorTranslator.FromHtml("#21665F");
+    internal static readonly Color Teal = ColorTranslator.FromHtml("#21665F");
     internal static readonly Color Warning = ColorTranslator.FromHtml("#F07860");
     private static readonly Color Normal = ColorTranslator.FromHtml("#79C784");
-    private static readonly Color Attention = ColorTranslator.FromHtml("#E5B567");
+    internal static readonly Color Attention = ColorTranslator.FromHtml("#E5B567");
 
-    private static RichTextBox Readout() => new()
+    internal static void DrawIssue(Graphics g, Rectangle area, Font font, bool high)
+    {
+        int size = Math.Min(area.Height - 2, (int)Math.Round(18 * g.DpiY / 96));
+        if (size < 6) return;
+        int x = area.X + (area.Width - size) / 2, y = area.Y + (area.Height - size) / 2;
+        using var brush = new SolidBrush(high ? Warning : Attention);
+        if (high)
+        {
+            int mid = x + size / 2, unit = Math.Max(1, size / 9);
+            g.FillPolygon(brush, new[] { new Point(mid, y), new Point(x, y + size), new Point(x + size, y + size) });
+            g.FillRectangle(Brushes.Black, mid - unit / 2, y + size / 3, unit, size / 3);
+            g.FillRectangle(Brushes.Black, mid - unit / 2, y + size * 3 / 4, unit, unit);
+        }
+        else
+        {
+            g.FillEllipse(brush, x, y, size, size);
+            TextRenderer.DrawText(g, "?", font, new Rectangle(x, y, size, size), Canvas,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+    }
+
+    internal static RichTextBox Readout() => new()
     {
         Multiline = true, Dock = DockStyle.Fill, ReadOnly = true, BackColor = Surface,
         BorderStyle = BorderStyle.None, ScrollBars = RichTextBoxScrollBars.Vertical, WordWrap = true, ForeColor = Primary,

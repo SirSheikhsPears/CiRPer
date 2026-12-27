@@ -64,14 +64,16 @@ internal sealed partial class Package
         internal readonly Resource[] Originals, Excluded;
         internal readonly HashSet<Resource> Manual;
         internal readonly Dictionary<Resource, string> Paths = new();
-        internal readonly List<(Resource Row, string Name, string Role)> Derived = new();
+        internal readonly List<(Resource Row, string Name, string Role, string Key)> Derived = new();
         internal readonly List<(Resource Image, string Name, string Set, string Role, string Property,
             char Channel, bool FromXY, string Key)> Maps = new();
         internal readonly List<(Resource Mesh, Resource Material, string Role, string Set, string Target)> MapUses = new();
         internal readonly List<string> MapNotes = new();
+        internal Dictionary<int, (Resource Image, Resource Substitute)> ExclusionNotes;
         internal readonly (object Record, int? Detail, int? Lod)[] Pairs;
         internal readonly bool Constant, CalculateZ;
         internal (Resource Image, Resource Material, string Property, Resource Mesh, string Role, int? Slot)[] Choices;
+        internal readonly (Resource Image, Resource Material, string Property, Resource Mesh, string Role, int? Slot)? PausedChoice;
         internal int Choice;
         internal object Context;
         internal readonly HashSet<string> Omitted = new();
@@ -116,6 +118,24 @@ internal sealed partial class Package
             }
             if (pending.Count != 0)
                 foreach (var row in package.Rows) Take(row);
+            Dictionary<Resource, Resource> roots = null;
+            if (Guide != null && (obj || maps))
+            {
+                Pairs = package.ModelPairs(Paths).ToArray();
+                var edges = Pairs.Select(p => (p.Detail, p.Lod)).Distinct().ToArray();
+                var partners = edges.ToLookup(p => p.Detail);
+                roots = new();
+                foreach (var group in edges.Where(p => p.Lod.HasValue).GroupBy(p => p.Lod.Value))
+                {
+                    var lod = package.Records[group.Key];
+                    if (!Paths.ContainsKey(lod)) continue;
+                    var detail = group.First().Detail;
+                    if (package.relationshipLimited || group.Count() != 1 || partners[detail].Count() != 1)
+                        MapNotes.Add($"Mesh #{group.Key} · Pair not unique or incomplete. Match names manually.");
+                    else if (detail.HasValue && Paths.ContainsKey(package.Records[detail.Value]))
+                        roots.Add(lod, package.Records[detail.Value]);
+                }
+            }
             HashSet<Resource> loose = null;
             bool materialSelected = false;
             foreach (var row in Originals)
@@ -125,17 +145,24 @@ internal sealed partial class Package
                     (loose ??= new HashSet<Resource>()).Add(row);
                 if (!(obj && row.Type == 4 || json && row.Type == 2)) continue;
                 string role = package.ModelRole(row);
-                string stem = Path.GetFileNameWithoutExtension(Paths[row]);
-                string suffix = role == "unspecified" ? "" : "_" + role;
-                Derived.Add((row, "derived/" + stem + suffix + (row.Type == 4 ? ".obj" : ".json"), role));
+                string name = row.Type == 4
+                    ? ModelStem(row, role == "lod", roots) + (role == "lod" ? "_lod.obj" : ".obj")
+                    : Path.GetFileNameWithoutExtension(Paths[row]) + (role == "unspecified" ? "" : "_" + role) + ".json";
+                string path = "derived/" + name;
+                Derived.Add((row, path, role, row.Type == 4 ? $"obj:{row.Index}" : path));
             }
             if (materialSelected || loose != null)
             {
                 Constant = constant;
                 CalculateZ = calculateZ;
-                if (Guide != null) Pairs = package.ModelPairs(Paths).ToArray();
                 Guide = "README.txt";
-                package.PlanMaps(this, loose, previous, choice, uncheckedFiles);
+                package.PlanMaps(this, roots, loose, previous, choice, uncheckedFiles);
+            }
+            else if (!maps && previous != null)
+            {
+                var last = previous.Choices != null && choice >= 0 && choice < previous.Choices.Length
+                    ? previous.Choices[choice] : previous.PausedChoice;
+                if (last.HasValue && manual.Contains(last.Value.Image)) PausedChoice = last;
             }
             SelectOutputs(uncheckedFiles);
         }
@@ -155,7 +182,7 @@ internal sealed partial class Package
             foreach (var row in Originals)
                 if (uncheckedFiles.Contains(Paths[row])) SetOutput(row, Paths[row], true);
             foreach (var d in Derived)
-                if (uncheckedFiles.Contains(d.Name)) SetOutput(null, d.Name, true);
+                if (uncheckedFiles.Contains(d.Key)) SetOutput(null, d.Name, true);
             ILookup<string, Resource> users = null;
             foreach (var m in Maps)
             {
@@ -188,7 +215,7 @@ internal sealed partial class Package
             }
             else Remember(key);
             SetOutput(original, path, omit);
-            if (path == key) return;
+            if (original != null || !path.EndsWith(".png", StringComparison.Ordinal)) return;
             if (!omit) Gaps.Remove((null, path));
             else
             {
@@ -247,7 +274,7 @@ internal sealed partial class Package
 
         string Source(Resource row) => paths.TryGetValue(row, out string path) ? path :
             plan.Paths.ContainsKey(row) ? "Input only" : plan.Excluded.Contains(row) ? "Excluded by you" :
-            !row.CanExport ? "No valid byte range" :
+            row.Protected ? "Protected" : !row.CanExport ? "No valid byte range" :
             row.Layer == "file" && ImageSuffix(row) == null ? "BIN only, not selected" : "Not selected";
         string Result(Resource row) => results.Contains(row) ? string.Join(", ", results[row]) : "not requested or unchecked.";
         using var writer = new StreamWriter(zip.CreateEntry(plan.Guide).Open(), new UTF8Encoding(false, true));
@@ -327,9 +354,8 @@ internal sealed partial class Package
         if (included.Count != 0)
         {
             writer.WriteLine();
-            writer.WriteLine("Texture sets · Copy shared PNGs for each model. Replace the set prefix with the target below.");
-            writer.WriteLine("Match the FBX stem, keeping _lod before the map suffix. Check sourceModelPairs before pairing.");
-            writer.WriteLine("For variants sharing a partner, copy that partner under each matched stem, including any -t ID.");
+            writer.WriteLine("Texture sets · Only copy the PNGs listed under each set. Replace the set prefix with the target when different.");
+            writer.WriteLine("Match the OBJ name, keeping _lod before the channel suffix and any -t material ID before _lod.");
             writer.WriteLine("An unspecified role or material alone requires manual naming. No geometry is implied.");
             writer.WriteLine("Check the predicted vertical flip and LOD padding. Masks may be constant. Recompression is lossy.");
             foreach (var set in included)
@@ -362,6 +388,7 @@ internal sealed partial class Package
         writer.Write("{\"source\":");
         writer.Write(json.Serialize(new { FileName, Sha256, Size, Name, Version, PackageVersion, Main,
             HeaderEnd, IndexEnd, DataStart, count = Records.Count, Matched, Warnings,
+            origin = Origin.Owner.Title, relativePath = Origin.Name, entryId = Origin.Id, archiveSha256 = Origin.Owner.ArchiveHash,
             planned = plan.Count, written = plan.Count - skipped,
             guide = plan.Guide, manifest = ZipPlan.ManifestName, ddsContext = plan.Context }));
         writer.Write(",\n\"uncheckedFiles\":[");
@@ -493,10 +520,9 @@ internal sealed partial class Package
         if (plan.Count == 0 || !path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             throw new IOException("Select resources and choose a new .zip file.");
         LocalFile(path, false);
-        using var input = OpenSource(source);
+        using var input = Origin.Source();
         using var hash = SHA256.Create();
-        if (input.Length != Size || Hex(hash.ComputeHash(input)) != Sha256)
-            throw new IOException("The CRP file has changed since inspection. Reopen the source.");
+        Origin.Verify(input);
         var available = new HashSet<Resource>(Rows);
         foreach (var item in chosen)
             if (!available.Remove(item) || !item.CanExport || item.Offset < 0 ||
@@ -537,7 +563,7 @@ internal sealed partial class Package
                         stream.Write(bytes, 0, length);
                         generated++;
                     }
-                    foreach (var (row, outputName, role) in plan.Derived)
+                    foreach (var (row, outputName, role, _) in plan.Derived)
                     {
                         if (plan.Omitted.Contains(outputName)) continue;
                         paths.TryGetValue(row, out string original);

@@ -10,10 +10,10 @@ namespace CrpInspector;
 
 internal sealed partial class Package
 {
-    internal System.Drawing.Bitmap Thumbnail()
+    internal Resource Snapshot()
     {
         var roots = Records.Where(r => r.Name == Main).Take(2).ToArray();
-        if (roots.Length != 1 || roots[0].Type != 103 || !roots[0].IsDescription || roots[0].NeedsReview) return null;
+        if (roots.Length != 1 || roots[0].Type != 103 || !roots[0].IsDescription || !roots[0].CanExport || roots[0].NeedsReview) return null;
         foreach (string key in new[] { "imageRef", "steamPreviewRef" })
         {
             string sum = roots[0].Value(key);
@@ -28,15 +28,22 @@ internal sealed partial class Package
             int p = 33;
             while (p <= image.Size - 12 && Word(p + 4) == 0x49444154) p += 12 + Word(p);
             if (p != image.Size - 12 || Word(p + 4) != 0x49454E44) continue;
-            try
-            {
-                using var input = new System.IO.MemoryStream(data, image.Offset, image.Size, false);
-                using var png = System.Drawing.Image.FromStream(input, false, true);
-                return new System.Drawing.Bitmap(png);
-            }
-            catch (Exception e) when (e is ArgumentException or OutOfMemoryException or System.Runtime.InteropServices.ExternalException) { }
+            return image;
         }
         return null;
+    }
+    internal Bitmap Thumbnail() => Snapshot() is Resource image ? Thumbnail(data, image.Offset, image.Size) : null;
+
+    internal static Bitmap Thumbnail(byte[] data, int offset, int size)
+    {
+        try
+        {
+            using var input = new MemoryStream(data, offset, size, false);
+            using var png = System.Drawing.Image.FromStream(input, false, true);
+            return new Bitmap(png);
+        }
+        catch (Exception e) when (e is ArgumentException or OutOfMemoryException or System.Runtime.InteropServices.ExternalException)
+        { return null; }
     }
 
     // Only the separate viewer requests the original pixels.
@@ -268,9 +275,35 @@ internal sealed partial class Package
         return n;
     }
 
-    // Signature already checked the magic and minimum header. Check framing, not decoded pixels.
-    private bool CompleteImage(Resource r, out string format)
+    internal static uint Crc32(byte[] data, int start, int count)
     {
+        uint crc = uint.MaxValue;
+        for (int j = start; j < start + count; j++)
+        {
+            crc ^= data[j];
+            for (int bit = 0; bit < 8; bit++)
+                crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xEDB88320u : 0u);
+        }
+        return ~crc;
+    }
+
+    internal static string ImageConflict(byte[] data, string kind, int start, int size, string name, int pe)
+    {
+        if (pe == start && name?.EndsWith(".png", StringComparison.OrdinalIgnoreCase) == true)
+            return $"PE at {pe} under a PNG name.";
+        if (kind is not ("PNG" or "JPEG" or "DDS" or "GIF" or "BMP" or "WEBP")) return null;
+        if (kind == "PNG")
+        {
+            CompleteImage(data, new Resource { Offset = start, Size = size, Kind = kind }, out _, out int end);
+            if (end > 0 && pe >= end) return $"Additional PE at {pe} after PNG ending at {end}.";
+        }
+        return $"Additional PE at {pe} in {kind} data starting at {start}.";
+    }
+
+    // Signature already checked the magic and minimum header. Check framing, not decoded pixels.
+    private static bool CompleteImage(byte[] data, Resource r, out string format, out int pngEnd)
+    {
+        pngEnd = 0;
         format = null;
         int n = r.Size;
         int B(int i) => data[r.Offset + i];
@@ -320,16 +353,13 @@ internal sealed partial class Package
                     if (B(j) is not (>= 'A' and <= 'Z' or >= 'a' and <= 'z')) return false;
                 if ((B(p + 6) & 32) != 0) return false; // Reserved bit
                 int crcAt = p + 8 + len;
-                uint crc = uint.MaxValue;
-                for (int j = p + 4; j < crcAt; j++)
-                {
-                    crc ^= data[r.Offset + j];
-                    for (int bit = 0; bit < 8; bit++)
-                        crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xEDB88320u : 0u);
-                }
-                if (~crc != unchecked((uint)BE32(crcAt))) return false;
+                if (Crc32(data, r.Offset + p + 4, len + 4) != unchecked((uint)BE32(crcAt))) return false;
                 if (type == 0x49454E44) // IEND
-                    return compressed >= 8 && len == 0 && crcAt + 4 == n && frames == declaredFrames;
+                {
+                    if (compressed < 8 || len != 0 || frames != declaredFrames) return false;
+                    pngEnd = r.Offset + crcAt + 4;
+                    return pngEnd == r.End;
+                }
                 if (type == 0x49444154) // IDAT
                 {
                     if (ended || (color == 3 && entries == 0)) return false;

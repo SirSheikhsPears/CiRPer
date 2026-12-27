@@ -10,6 +10,10 @@ internal sealed partial class CiRPer
 {
     private Resource CurrentRow => grid.CurrentCell?.RowIndex is int i && i >= 0 && i < shown.Count ? shown[i] : null;
 
+    private readonly Dictionary<Resource, Resource> hiddenIssues = new();
+    private int pngWidth;
+    private const TextFormatFlags BadgeFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+
     private void BuildGrid()
     {
         grid.Dock = DockStyle.Fill;
@@ -48,9 +52,9 @@ internal sealed partial class CiRPer
             {
                 0 => selected.Contains(row),
                 1 => Prefix(row) + Clean(package.DisplayName(row)),
-                2 => (HasIssue(row) ? "! " : "") + TableType(row),
+                2 => TableType(row),
                 3 => Clean(package.UsedBy(row)),
-                4 => row.CanExport ? row.Size.ToString("N0") : "—",
+                4 => row.Sha256 != null ? row.Size.ToString("N0") : "—",
                 _ => null
             };
         };
@@ -78,11 +82,25 @@ internal sealed partial class CiRPer
             else
                 ControlPaint.DrawBorder(e.Graphics, box, Primary, ButtonBorderStyle.Solid);
             var row = shown[e.RowIndex];
-            if (row.Layer == "record" && row.Index is int id && expandable.Contains(id) && !expanded.Contains(id) &&
-                markedDds.Contains(id))
-                TextRenderer.DrawText(e.Graphics, "● DDS", grid.Font,
-                    Rectangle.FromLTRB(box.Right + 3, cell.Top, cell.Right, cell.Bottom), Accent,
-                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            if (row.Layer == "record" && row.Index is int id && expandable.Contains(id) && !expanded.Contains(id))
+            {
+                int x = box.Right + 8 * grid.DeviceDpi / 96;
+                if (markedPng.Contains(id))
+                {
+                    TextRenderer.DrawText(e.Graphics, "● PNG", grid.Font,
+                        Rectangle.FromLTRB(x, cell.Top, cell.Right, cell.Bottom), ReaderBlue, BadgeFlags);
+                    x += pngWidth + 3 * grid.DeviceDpi / 96;
+                }
+                if (markedDds.Contains(id))
+                    TextRenderer.DrawText(e.Graphics, "● DDS", grid.Font,
+                        Rectangle.FromLTRB(x, cell.Top, cell.Right, cell.Bottom), ReaderBlue, BadgeFlags);
+            }
+            int priority = hiddenIssues.TryGetValue(row, out var child) ? Math.Max(row.Priority, child.Priority) : row.Priority;
+            if (priority != 0)
+            {
+                int width = 24 * grid.DeviceDpi / 96;
+                DrawIssue(e.Graphics, new Rectangle(cell.Right - width, cell.Y, width, cell.Height), grid.Font, priority == 2);
+            }
             e.Handled = true;
         };
         void Pick()
@@ -129,7 +147,10 @@ internal sealed partial class CiRPer
 
     private void FitColumns()
     {
-        grid.Columns[0].MinimumWidth = 18 * grid.DeviceDpi / 96 + 8 + TextRenderer.MeasureText("● DDS", grid.Font).Width;
+        pngWidth = TextRenderer.MeasureText("● PNG", grid.Font, Size.Empty, BadgeFlags).Width;
+        int ddsWidth = TextRenderer.MeasureText("● DDS", grid.Font, Size.Empty, BadgeFlags).Width;
+        grid.Columns[0].MinimumWidth = 4 + (int)Math.Round(18 * grid.DeviceDpi / 96.0) +
+            2 * (8 * grid.DeviceDpi / 96) + pngWidth + 3 * grid.DeviceDpi / 96 + ddsWidth + 24 * grid.DeviceDpi / 96;
         int space = TextRenderer.MeasureText("0000000000", grid.Font, Size.Empty, TextFormatFlags.NoPadding).Width;
         for (int i = 1; i < grid.Columns.Count; i++)
             grid.Columns[i].HeaderCell.Style.Padding = grid.Columns[i].DefaultCellStyle.Padding = new Padding(0, 0, space, 0);
@@ -151,7 +172,7 @@ internal sealed partial class CiRPer
         "record" when r.Kind == "ColossalFramework.Importers.Image" => "Image (serialized)",
         "record" when r.Kind is "Mesh" or "Material" or "Texture2D" => LabelOf(r) + " (serialized)",
         "file" when r.Kind is "DDS" or "PNG" or "JPEG" or "GIF" or "BMP" or "WEBP" =>
-            r.Kind + " (image)" + (!r.CanExport ? " · No valid range" : package.ImageSuffix(r) == null ? " · BIN only" : ""),
+            r.Kind + " (image)" + (r.Protected ? " · Protected" : !r.CanExport ? " · No valid range" : package.ImageSuffix(r) == null ? " · BIN only" : ""),
         _ => LabelOf(r)
     };
 
@@ -162,7 +183,7 @@ internal sealed partial class CiRPer
         bool Match(string s) => s?.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
         bool Include(Resource r) => filter.SelectedItem switch
         {
-            "Needs review" => HasIssue(r),
+            "Needs review" => r.Priority != 0,
             "Meshes" => r.Layer == "record" && r.Type == 4,
             "Materials" => r.Layer == "record" && r.Type == 2,
             "Textures" => (r.Layer == "record" && r.Type == 3) ||
@@ -188,6 +209,7 @@ internal sealed partial class CiRPer
         // Keep direct search hits and safety filters flat, even when their parent is absent.
         shown = matches;
         expandable.Clear();
+        hiddenIssues.Clear();
         if (query.Length == 0 && filter.SelectedItem is "All" or "Textures" or "Metadata")
         {
             int? parent = null;
@@ -197,7 +219,11 @@ internal sealed partial class CiRPer
                 if (r.Layer == "record") { parent = r.Index; return false; }
                 if (!parent.HasValue || r.Index != parent) return false;
                 expandable.Add(parent.Value);
-                return !expanded.Contains(parent.Value);
+                if (expanded.Contains(parent.Value)) return false;
+                var record = package.Records[parent.Value];
+                if (r.Priority != 0 && (!hiddenIssues.TryGetValue(record, out var other) || other.Priority < r.Priority))
+                    hiddenIssues[record] = r;
+                return true;
             });
         }
         expand.Enabled = expandable.Count != 0;

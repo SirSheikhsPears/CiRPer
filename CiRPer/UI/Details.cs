@@ -28,35 +28,13 @@ internal sealed partial class CiRPer
 
     private Resource RecordOf(Resource r) => r.Index.HasValue ? package?.Records[r.Index.Value] : null;
 
-    private static bool ConfirmedMetadata(string structure) =>
-        structure?.StartsWith("Confirmed asset metadata / ", StringComparison.Ordinal) == true;
-
-    private static bool NeedsAttention(Resource r) => r.Info.ContainsKey("review") || r.Info.ContainsKey("scan") ||
-        r.Info.ContainsKey("resourceReferencesPartial") || r.Layer == "gap" ||
-        r.PE?.Code?.ApiIssue != null ||
-        r.PE is { Kind: "DOTNET", Code: null } || r.PE?.Code?.Incomplete == true;
-
-    private bool HasIssue(Resource r) => HasRedIssue(r) || NeedsAttention(r);
-
-    private bool HasRedIssue(Resource r)
-    {
-        var record = RecordOf(r);
-        bool inherited = r != record && record?.Info.ContainsKey("partialObject") == true;
-        return r.Error != null || r.Warning != null ||
-            (r.Info.ContainsKey("warning") && !(inherited && r.Layer == "object" && r.Kind == "UNRESOLVED")) ||
-            r.AssetIssue != null || r.Entry?.Warning != null || r.PE?.Code is { Calls: > 0 } ||
-            r.Info.ContainsKey("linkIssue") || r.Info.ContainsKey("partialPE") ||
-            r.Value("classification") is "Unexpected executable content" or "Invalid structure" ||
-            r.Kind == "PE_CLI" || record?.Error != null || (!inherited && record?.Warning != null) ||
-            record?.Info.ContainsKey("linkIssue") == true;
-    }
-
-    private Color AssessmentColor(Resource r) => HasRedIssue(r) ? Warning : NeedsAttention(r) ? Attention :
-        r.Info.ContainsKey("assessment") || r.Value("classification") == "Unresolved content" ||
+    private static Color AssessmentColor(Resource r) => r.Priority == 2 ? Warning : r.Priority == 1 ? Attention :
+        r.Protected || r.Info.ContainsKey("assessment") || r.Value("classification") == "Unresolved content" ||
         r.Info.ContainsKey("content") || r.Info.ContainsKey("aiAssembly") ? Primary : Normal;
 
     private void Describe()
     {
+        SampleButton();
         int i = grid.CurrentCell?.RowIndex ?? -1;
         if (package == null || i < 0 || i >= shown.Count)
         {
@@ -73,7 +51,7 @@ internal sealed partial class CiRPer
         bool description = r.Type == 103 && r.IsDescription && r.Error == null;
         var pe = r.PE;
         string category = r.Value("classification"), structure = r.Value("structure");
-        bool metadata = ConfirmedMetadata(structure);
+        bool metadata = r.InMetadata;
         string fileType = pe == null ? null : pe.Dll ? "DLL" : "EXE";
         string context = structure switch
         {
@@ -94,7 +72,7 @@ internal sealed partial class CiRPer
         string heading = category switch
         {
             "Executable metadata" => "Code in asset metadata",
-            "Unexpected executable content" => "Unidentified executable file",
+            "Unexpected executable content" => "Executable outside confirmed metadata",
             "Standalone assembly" => "Separate .NET assembly",
             "Invalid structure" => "Invalid resource structure",
             null or "Unresolved content" when description => "CS1 asset description",
@@ -111,7 +89,7 @@ internal sealed partial class CiRPer
         string explanation = category switch
         {
             "Executable metadata" => "Executable data was found inside a confirmed asset metadata value. This identifies its location only.",
-            "Unexpected executable content" => "An executable file was found inside this CRP, but CiRPer could not establish its relationship to the asset or its metadata.",
+            "Unexpected executable content" => "PE outside a confirmed metadata value. Dependency evidence is shown separately.",
             "Standalone assembly" => "A .NET assembly occupies the entire assembly record.",
             "Invalid structure" => "The record failed a range or integrity check. See the error below.",
             null or "Unresolved content" when description => "CustomAssetMetaData recognized. Asset and user data links are checked separately.",
@@ -134,7 +112,6 @@ internal sealed partial class CiRPer
         using var title = new Font(Font.FontFamily, 12, FontStyle.Bold);
         using var bold = new Font(Font.FontFamily, 10, FontStyle.Bold);
         using var rule = new Font(Font.FontFamily, 8, FontStyle.Strikeout);
-        using var small = new Font(Font.FontFamily, 8);
         using var gap = new Font(Font.FontFamily, 3);
         var text = new StringBuilder();
         var styles = new List<(int Start, int Length, Color Ink, Font Face, bool Label)>();
@@ -149,11 +126,11 @@ internal sealed partial class CiRPer
             Put(name + "\n", Primary, bold);
             Put("\n", Primary, gap);
         }
-        void Line(string label, object value, bool warning = false, Font face = null)
+        void Line(string label, object value, bool warning = false)
         {
             if (value == null) return;
-            Put(Clean(label) + "\t", warning ? Warning : Secondary, label: true);
-            Put(Clean(value.ToString()) + "\n", warning ? Warning : Primary, face);
+            Put(Clean(label) + "\t", warning ? Attention : Secondary, label: true);
+            Put(Clean(value.ToString()) + "\n", warning ? Attention : Primary);
         }
 
         string name = Clean(package.DisplayName(r));
@@ -168,8 +145,17 @@ internal sealed partial class CiRPer
             Line("Format", info.Format);
             Line("Size", $"{shownImage.Size:N0} bytes");
         }
-        else Put(displayType + (r.CanExport ? $"   ·   {r.Size:N0} B" : "") + "\n", Secondary);
+        else Put(displayType + (r.Sha256 != null ? $"   ·   {r.Size:N0} B" : "") + "\n", Secondary);
         Section("Assessment");
+        if (r.Danger != null) Put("High risk · " + Clean(r.Danger) + "\n", Warning, bold);
+        if (r.Check != null) Put(Clean(r.Check) + "\n", AssessmentColor(r), bold);
+        if (hiddenIssues.TryGetValue(r, out var child))
+        {
+            string reason = child.Danger ?? child.Check ?? child.Issue ?? child.PE?.Code?.Summary;
+            Put(Clean($"Expand for {child.Name} · {reason}") + "\n", AssessmentColor(child), bold);
+        }
+        if (r.Protected) Put(r.CanSample ? "Protected bytes · separate analysis ZIP only.\n" :
+            "Protected bytes · unreliable record boundaries. Export unavailable.\n", Secondary);
         var entry = r.Entry ?? r;
         var bytes = r.Bytes;
         if (pe == null) Put(heading + "\n", AssessmentColor(r), bold);
@@ -196,9 +182,9 @@ internal sealed partial class CiRPer
         if (metadata) Declarations("Metadata");
         if (pe?.Name != null) Line("Assembly", $"{pe.Name} · {r.Size:N0} B");
         if (category == "Unexpected executable content")
-            Line("Review", "Image location unresolved · No confirmed metadata link", true);
+            Line("Location", "No confirmed metadata link");
         if (pe?.Code is CodeInspection inspection)
-            Put(Clean(inspection.Summary) + "\n", inspection.Calls > 0 ? Warning : inspection.Incomplete ? Attention : Primary, bold);
+            Put(Clean(inspection.Summary) + "\n", inspection.Calls > 0 || inspection.Incomplete ? Attention : Primary, bold);
         Put("\n", Primary, gap);
         text.Append(Clean(explanation)).Append('\n');
         Line("Error", r.Error, true);
@@ -213,7 +199,7 @@ internal sealed partial class CiRPer
         }
         Line("Link issue", r.Value("linkIssue"), true);
         Line("Scan", r.Value("scan"), true);
-        Line("Review", r.Value("review"), true);
+        Line("Review", r.Value("review"), !(metadata && r.Kind == "GZIP"));
 
         if (pe != null)
         {
@@ -226,12 +212,19 @@ internal sealed partial class CiRPer
             else if (pe.Kind == "NATIVE_PE")
                 Put("Native executable. .NET code inspection does not apply.\n", Secondary);
             else Put("Code inspection incomplete. CLI metadata could not be resolved.\n", Attention);
+            Line("Declared CS1 API", pe.Code?.GameApi);
+            Line("Dependency tables", pe.Code?.GraphIssue, true);
+            if (package.Origin.Owner.Single)
+            {
+                Section("Package dependency evidence");
+                Put(string.Join("\n", package.Origin.Notes) + "\n", Secondary);
+            }
         }
 
         if (r.Layer == "record" && r.Type == 3 && r.Index is int id)
         {
             string hint = package.TextureImage(r) is not Resource image ? "No separate image confirmed." :
-                !image.CanExport ? "The image has no valid byte range." :
+                image.Protected ? "Protected image." : !image.CanExport ? "The image has no valid byte range." :
                 !expandable.Contains(id) ? "Clear Search and use Files to select the image separately." :
                 expanded.Contains(id) ? "Select the image row below for the image alone." :
                 "Use the arrow to reveal the separate image row.";
@@ -247,7 +240,7 @@ internal sealed partial class CiRPer
             output += r.Type == 4 ? " + optional OBJ if supported" : " + optional material info (JSON) if supported";
         string State(Resource item) => plan?.Saved.ContainsKey(item) == true ? "Yes" :
             selected.Contains(item) ? "Input only" : excluded.Contains(item) ? "Excluded" : "No";
-        Line("Available", r.CanExport ? output : "No valid byte range");
+        Line("Available", r.Protected ? "Excluded · protected range" : r.CanExport ? output : "No valid byte range");
         if (r.CanExport) Line("Original in ZIP", State(r));
 
         var relationships = package.RelationshipDetails(r, true).ToArray();
@@ -256,7 +249,7 @@ internal sealed partial class CiRPer
         {
             Section("Resource relationships");
             if (r.Type == 4) Put("Selecting a mesh includes confirmed materials and DDS across all uses.\n", Secondary);
-            bool columns = false;
+            bool columns = false, firstProperty = false;
             foreach (var (linkHeading, link) in package.LinkedTextures(r))
             {
                 if (linkHeading != null)
@@ -264,32 +257,40 @@ internal sealed partial class CiRPer
                     string caption = excluded.Contains(link.Material) ? linkHeading + " · Excluded" : linkHeading;
                     foreach (string part in caption.Split('\n')) Put(Clean(part) + "\n", Primary, bold);
                     columns = false;
+                    firstProperty = true;
                     continue;
                 }
+                if (firstProperty) text.Append('\n');
+                firstProperty = false;
                 var img = link.Texture == null ? null : package.TextureImage(link.Texture);
                 var spec = package.ImageInfo(img);
                 string property = Clean(link.Property), number = link.Texture?.Index?.ToString() ?? "—";
                 string format = link.Missing ?? (img == null ? "No separate image" :
                     spec.Format == "—" ? Clean(img.Kind) : spec.Format);
                 string zipState = img == null ? "—" : State(img);
-                if (compactLinks || img == null || number.Length > 4 ||
-                    TextRenderer.MeasureText(property, small).Width >= 95 * details.DeviceDpi / 96)
+                bool Fits(string value, int width) => TextRenderer.MeasureText(value, grid.Font, Size.Empty,
+                    TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width + 3 < width * details.DeviceDpi / 96;
+                if (compactLinks || img == null || !Fits(property, 95) || !Fits(number, 33) ||
+                    !Fits(format, 82) || !Fits(spec.Resolution, 106))
                 {
-                    Put($"Texture2D\t{property}\nID\t{number}\nImage\t{format}\nResolution\t{spec.Resolution}\nZIP\t{zipState}\n", Primary, small);
+                    Put($"Texture2D\t{property}\nID\t{number}\nImage\t{format}\nResolution\t{spec.Resolution}\nZIP\t{zipState}\n", Primary);
                     columns = false;
                     continue;
                 }
-                if (!columns) Put("Texture2D\tID\tImage\tResolution\tZIP\n", Accent, small);
+                if (!columns) Put("Texture2D\tID\tImage\tResolution\tZIP\n", Accent);
                 columns = true;
-                Put($"{property}\t{number}\t{format}\t{spec.Resolution}\t{zipState}\n", Primary, small);
+                Put($"{property}\t{number}\t{format}\t{spec.Resolution}\t{zipState}\n", Primary);
             }
             foreach (string note in relationships)
                 Put(Clean(note) + "\n", Secondary);
         }
         int tableEnd = text.Length;
         bool fold = relationships.Length > 0 || hasImage;
-        technical.Visible = fold;
-        technical.Text = expandedInfo ? "− Technical details" : "+ Technical details";
+        bool fields = record != null && (r == record
+            ? r.Info.ContainsKey("fields") || r.Value("root") == "UnityEngine.GameObject"
+            : r.Layer == "object" && (r.Info.ContainsKey("fields") || r.Kind == "UNRESOLVED"));
+        technical.Visible = fold || fields;
+        technical.Text = (expandedInfo ? "− " : "+ ") + (fields ? "Stored fields" : "Technical details");
         Section("Technical information");
         Line("Content type", pe == null ? type : (pe.Kind == "DOTNET" ? ".NET " : "PE ") + fileType);
         Line("Metadata context", context, context == "Unresolved");
@@ -322,6 +323,8 @@ internal sealed partial class CiRPer
         if (r.Layer == "gap") Line("Review", "Range outside the index", true);
         if (r.Info.ContainsKey("resourceReferencesPartial"))
             Line("Review", "Resource references incomplete", true);
+        if (r.Info.ContainsKey("assetLinksPartial"))
+            Line("Review", "Asset links incomplete", true);
         Line("PE / CLI structure", pe?.Kind switch
         {
             "DOTNET" => "PE and CLI recognized", "PE_CLI" => "PE recognized, CLI unresolved",
@@ -336,8 +339,9 @@ internal sealed partial class CiRPer
         bool mismatch = compared && !string.Equals(md5, stored, StringComparison.OrdinalIgnoreCase);
         Line("Record MD5", !compared ? "Not checked" : mismatch ? "Mismatch" : "Matches", mismatch);
         Line("Format", pe == null ? r.Kind : $"{pe.Format} · 0x{pe.Machine:X4} · {fileType}");
-        Line("Size", r.CanExport ? $"{r.Size:N0} B" : "Unavailable");
-        if (!fold) Line("Byte range", r.CanExport ? $"[{r.Offset}, {r.End})" : "Unavailable");
+        if (r.CanExport && r.Error == null) Line("Source triangles", r.SourceTriangles);
+        Line("Size", r.Sha256 != null ? $"{r.Size:N0} B" : "Unavailable");
+        if (!fold) Line("Byte range", r.Sha256 != null ? $"[{r.Offset}, {r.End})" : "Unavailable");
         Line("Review", pe?.Code?.ApiIssue, true);
         Line("PE candidate at", r.Value("partialPE"), true);
 
@@ -350,10 +354,10 @@ internal sealed partial class CiRPer
         }
         Line("Module", pe?.ModuleName);
         Line("Version", pe?.Version);
-        Line("SHA-256", r.Sha256, face: small);
-        Line("Record MD5", md5, mismatch, small);
-        Line("Stored MD5", stored, mismatch, small);
-        Line("MVID", pe?.Mvid, face: small);
+        Line("SHA-256", r.Sha256);
+        Line("Record MD5", md5, mismatch);
+        Line("Stored MD5", stored, mismatch);
+        Line("MVID", pe?.Mvid);
         if (pe?.References.Length > 0)
         {
             Put($"References ({pe.References.Length})\n", Secondary, bold);
@@ -363,11 +367,16 @@ internal sealed partial class CiRPer
         if (!fold || expandedInfo)
         {
             technicalStart = text.Length;
+            if (expandedInfo && fields)
+            {
+                Section("Stored fields");
+                package.DescribeFields(r, (label, value) => Line(label, value));
+            }
             if (fold)
             {
                 Section("Technical details");
                 Line("Record name", record?.Name);
-                Line("Byte range", r.CanExport ? $"[{r.Offset}, {r.End})" : "Unavailable");
+                Line("Byte range", r.Sha256 != null ? $"[{r.Offset}, {r.End})" : "Unavailable");
                 foreach (string link in package.RelationshipDetails(r, false)) Put(Clean(link) + "\n", Primary);
             }
             Section("Additional diagnostics");
@@ -379,7 +388,7 @@ internal sealed partial class CiRPer
             if (pe != null && r.Value("scripted") == "True")
                 Line("Path label", r.Value("roadBuilderNames") == "True" ? "Road Builder name set" : "ExpressionWrapper");
             foreach (var pair in r.Info)
-                if (pair.Key == "resourceReferences" && pair.Value is List<string[]> references)
+                if (pair.Key is ("resourceReferences" or "assetLinks") && pair.Value is List<string[]> references)
                 {
                     foreach (var reference in references) Line("Reference", string.Join(" · ", reference));
                 }
@@ -392,7 +401,7 @@ internal sealed partial class CiRPer
         // Insert plain text once. Only the application supplies the formatting.
         details.Text = text.ToString();
         details.SelectAll();
-        details.SelectionFont = Font;
+        details.SelectionFont = grid.Font;
         details.SelectionColor = Primary;
         details.SelectionHangingIndent = 0;
         int column = 142 * details.DeviceDpi / 96;

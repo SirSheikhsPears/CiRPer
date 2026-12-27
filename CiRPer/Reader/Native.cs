@@ -79,6 +79,7 @@ internal static class Native
                 throw new InvalidDataException("Unknown type " + Reader.Clip(aqn, 150));
             component["aiAssembly"] = ai.Groups["library"].Value;
             component["aiVersion"] = ai.Groups["version"].Value;
+            component["aiToken"] = aqn.Substring(aqn.LastIndexOf('=') + 1).ToLowerInvariant();
         }
         if (type is "CustomAssetMetaData" or "AssetDataWrapper+UserAssetData" or "ColossalFramework.Packaging.Package+Asset")
             canonical = names.Length == 3 && Regex.IsMatch(names[2],
@@ -86,30 +87,38 @@ internal static class Native
         return type;
     }
 
-    public static Props Inspect(Reader r, int version, Action<int, int, string, string, Props> emit, out bool description)
+    public static Props Inspect(Reader r, int version, Action<int, int, string, string, Props> emit,
+        out bool description, out int? triangles,
+        Action<int, string, int, string, string, int, int, string> report = null)
     {
+        triangles = null;
         var info = new Props();
         int offset = 0, blobs = 0;
         int fieldStart = -1, valueStart = -1;
         string key = null;
         string context = "UNKNOWN";
-        int referenceBudget = 65536;
+        int referenceBudget = 65536, assetBudget = 65536;
         Props pendingAI = null;
 
         // Capture existing reads only; do not extend the native parser's read range.
         void Capture(Props summary, params string[] reference)
+            => Remember(summary, "resourceReferences", ref referenceBudget, reference);
+        void Asset(Props summary, params string[] reference)
+            => Remember(summary, "assetLinks", ref assetBudget, reference);
+        void Remember(Props summary, string field, ref int budget, string[] reference)
         {
+            if (summary == null) return;
             int cost = 32;
             foreach (string value in reference) cost += value?.Length ?? 0;
-            if (cost > referenceBudget)
+            if (cost > budget)
             {
-                summary["resourceReferencesPartial"] = true;
-                info["resourceReferencesPartial"] = true;
+                summary[field + "Partial"] = true;
+                info[field + "Partial"] = true;
                 return;
             }
-            referenceBudget -= cost;
-            if (!summary.TryGetValue("resourceReferences", out var existing))
-                summary["resourceReferences"] = existing = new List<string[]>();
+            budget -= cost;
+            if (!summary.TryGetValue(field, out var existing))
+                summary[field] = existing = new List<string[]>();
             ((List<string[]>)existing).Add(reference);
         }
 
@@ -151,7 +160,8 @@ internal static class Native
             {
                 switch (type)
                 {
-                    case "ModInfo[]" or "VehicleInfo+VehicleTrailer[]": r.Str(4096); r.Skip(8); break;
+                    case "ModInfo[]": r.Str(4096); r.Skip(8); break;
+                    case "VehicleInfo+VehicleTrailer[]": Asset(models, "trailer", r.Str(4096)); r.Skip(8); break;
                     case "PropInfo+Variation[]" or "TreeInfo+Variation[]" or "DisasterProperties+DisasterSettings[]":
                         r.Str(4096); r.Skip(4); break;
                     case "PropInfo+Effect[]": r.Str(4096); r.Skip(24); break;
@@ -159,11 +169,11 @@ internal static class Native
                     case "BuildingInfo+SubInfo[]": r.Str(4096); r.Skip(17); break;
                     case "BuildingInfo+MeshInfo[]": r.Str(4096); r.Skip(version >= 9 ? 28 : 24); break;
                     case "BuildingInfo+PathInfo[]":
-                        r.Str(4096); ArrayOf(12); ArrayOf(12); r.Skip(5);
+                        Asset(models, "path", i.ToString(), r.Str(4096)); ArrayOf(12); ArrayOf(12); r.Skip(5);
                         if (version >= 5) { ArrayOf(1); ArrayOf(4); ArrayOf(1); }
                         if (version >= 11) r.Skip(2);
                         break;
-                    case "VehicleInfo+Effect[]": r.Str(4096); r.Skip(version >= 10 ? 24 : 16); break;
+                    case "VehicleInfo+Effect[]": Asset(models, "effect", r.Str(4096)); r.Skip(version >= 10 ? 24 : 16); break;
                     case "VehicleInfo+MeshInfo[]" or "ParadeGroupInfo+Prop[]": r.Str(4096); r.Skip(16); break;
                     case "ParadeGroupInfo+Performer[]": r.Str(4096); r.Skip(16); r.Str(4096); break;
                     case "ParadeGroupInfo+Vehicle[]":
@@ -174,9 +184,13 @@ internal static class Native
                     case "CitizenColors+ColorSet[]": r.Str(4096); ArrayOf(16); break;
                     case "NetInfo+Lane[]":
                         r.Skip(36);
-                        for (int j = r.Count(66); j > 0; j--)
+                        int props = r.Count(66);
+                        for (int j = 0; j < props; j++)
                         {
-                            r.Skip(28); ReadStrings(2); r.Skip(36);
+                            r.Skip(28);
+                            string prop = r.Str(4096);
+                            if (prop.Length > 0) Asset(models, "laneProp", i.ToString(), j.ToString(), prop);
+                            r.Str(4096); r.Skip(36);
                             if (version >= 8) r.Skip(1);
                             if (version >= 9) r.Skip(16);
                         }
@@ -212,15 +226,31 @@ internal static class Native
         {
             int count = r.Count(1, 4096);
             summary["fields"] = count;
+            report?.Invoke(offset, owner, -1, null, null, r.Position, count, null);
             var modelFields = owner == "NetInfo" ? new HashSet<string>(StringComparer.Ordinal) : null;
             for (int i = 0; i < count; i++)
             {
                 fieldStart = r.Position;
                 valueStart = -1;
                 string type = Header(r, out bool canonical);
-                if (type == null) continue;
+                if (type == null)
+                {
+                    report?.Invoke(offset, owner, i, null, null, fieldStart, 1, null);
+                    continue;
+                }
+                string literal = null;
                 key = r.Str(512);
                 valueStart = r.Position;
+                string wanted = (owner, key) switch
+                {
+                    ("NetInfo", "m_lanes") => "NetInfo+Lane[]",
+                    ("BuildingInfo", "m_paths") => "BuildingInfo+PathInfo[]",
+                    ("VehicleInfo", "m_trailers") => "VehicleInfo+VehicleTrailer[]",
+                    ("VehicleInfo", "m_effects") => "VehicleInfo+Effect[]",
+                    ("BuildingInfo" or "NetInfo", "m_UIEditorCategory") => "System.String",
+                    _ => null
+                };
+                if (wanted != null && (wanted != type || summary.ContainsKey(key))) summary["assetLinksPartial"] = true;
                 if (owner == "NetInfo" && (key is "m_segments" or "m_nodes") &&
                     (!modelFields.Add(key) || type != (key == "m_segments" ? "NetInfo+Segment[]" : "NetInfo+Node[]")))
                     summary["resourceReferencesPartial"] = true;
@@ -247,10 +277,10 @@ internal static class Native
                 if (Strings.Contains(type) || legacyAsset ||
                     (type == "PropInfo" && version >= 9) || ((type is "CitizenInfo" or "VehicleInfo") && version >= 12))
                 {
-                    string value = r.Str(4096);
+                    string value = literal = r.Str(4096);
                     if (link && value.Length != 32) summary["linkIssue"] = "Invalid userDataRef length";
                     if (link && value.Length == 32) summary[key] = value;
-                    else if (assetRef || key == "templateName") summary[key] = Reader.Clip(value, 256);
+                    else if (assetRef || key == "templateName" || wanted == type) summary[key] = Reader.Clip(value, 256);
                     if (lod && type == "UnityEngine.GameObject")
                         Capture(summary, "lodObject", key, value);
                     if (type == "NetInfo" && owner.EndsWith("AI", StringComparison.Ordinal) &&
@@ -311,10 +341,11 @@ internal static class Native
                         bool model = owner == "NetInfo" &&
                             ((key == "m_segments" && type == "NetInfo+Segment[]") ||
                              (key == "m_nodes" && type == "NetInfo+Node[]"));
-                        int n = Elements(type, model ? summary : null);
-                        if (key is "m_lanes" or "m_segments" or "m_nodes" or "m_props" or "mods") summary[key] = n;
+                        int n = Elements(type, model || wanted == type ? summary : null);
+                        if (wanted == type || key is "m_lanes" or "m_segments" or "m_nodes" or "m_props" or "mods") summary[key] = n;
                         break;
                 }
+                report?.Invoke(offset, owner, i, key, type, valueStart, r.Position - valueStart, literal);
             }
             fieldStart = -1;
         }
@@ -385,7 +416,12 @@ internal static class Native
                     foreach (int stride in new[] { 8, 12, 16, 32, 64 }) ArrayOf(stride);
                     int subMeshes = r.Count(4);
                     info["subMeshes"] = subMeshes;
-                    for (int i = 0; i < subMeshes; i++) ArrayOf(4);
+                    triangles = 0;
+                    for (int i = 0; i < subMeshes; i++)
+                    {
+                        int indices = ArrayOf(4);
+                        triangles = indices % 3 == 0 ? triangles + indices / 3 : null;
+                    }
                     break;
                 case "UnityEngine.Material":
                     info["shader"] = r.Str(2048);
@@ -420,6 +456,7 @@ internal static class Native
         }
         catch (InvalidDataException error)
         {
+            triangles = null;
             description = false;
             if (fieldStart >= 0)
             {

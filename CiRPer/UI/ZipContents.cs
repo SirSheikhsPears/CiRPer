@@ -41,13 +41,13 @@ internal sealed class ZipContents : Panel
         Controls.AddRange(new Control[] { contents, planned, totals, zipName });
         var nameFont = new Font(headingFamily, 14.25f, FontStyle.Bold);
         var countFont = new Font(family, 11.25f);
-        var listFont = new Font(family, 11);
+        var listFont = new Font(family, 12);
         zipName.Font = nameFont;
         zipName.ForeColor = ZipWhite;
         totals.Font = countFont;
         contents.Font = listFont;
         var bold = new Font(headingFamily, 11, FontStyle.Bold);
-        var small = new Font(family, 10.5f);
+        var small = new Font(family, 10);
         var tip = new ToolTip();
         var text = ColorTranslator.FromHtml("#D6DCDF");
         var amber = ColorTranslator.FromHtml("#EFD3A0");
@@ -202,13 +202,18 @@ internal sealed class ZipContents : Panel
                     Add("derived/", derived);
                 foreach (var item in plan.Derived)
                     Add(System.IO.Path.GetFileName(item.Name), item.Row.Type == 4 ? "OBJ" : "JSON",
-                        item.Name + " · Planned if supported", path: item.Name);
+                        item.Name + " · Planned if supported", path: item.Name, key: item.Key);
                 foreach (var map in plan.Maps)
                     Add(map.Name.Substring("derived/".Length), "Generated PNG", map.Name + " · " + map.Property +
                         (map.Channel != 'n' ? "" : map.FromXY ? " · Z = f(X,Y)" : " · Z = 1"), path: map.Name, key: map.Key);
                 if (plan.Conflicts?.Count > 0)
                     Add("Merged PNGs · Review conflicting choices", "Included", string.Join("\n", plan.Conflicts));
-                foreach (string note in plan.MapNotes) Add(note, "Map note", note);
+                for (int i = 0; i < plan.MapNotes.Count; i++)
+                    if (plan.ExclusionNotes?.ContainsKey(i) != true)
+                        Add(plan.MapNotes[i], "Map note", plan.MapNotes[i]);
+                if (plan.ExclusionNotes != null)
+                    foreach (var (image, other) in plan.ExclusionNotes.Values.Distinct())
+                        if (other != null) Add($"DDS #{image.Index} · Using identical DDS #{other.Index}", "Map note");
                 if (plan.Count != 0)
                 {
                     Add(Package.ZipPlan.ManifestName, "Generated");
@@ -239,15 +244,27 @@ internal sealed class ZipContents : Panel
                         !plan.Constant || file.StartsWith("Z_from_XY/", StringComparison.Ordinal) ? "Z = f(X,Y) · " : "Z = 1 · ";
                     Missing("Omitted · " + z + file, gap.Value);
                 }
-            if (plan.Excluded.Any(r => !hidden(r)) || plan.Gaps.Keys.Any(k => k.Dds != null))
-                Add("Excluded by you", null);
+            var gaps = plan.Excluded.Length == 0 || plan.Gaps.Count == 0 ? null :
+                plan.Gaps.Where(g => g.Key.Dds != null).ToLookup(g => g.Key.Dds);
+            bool heading = false;
             foreach (var row in plan.Excluded)
-                if (!hidden(row))
-                    Add(Clean(package.DisplayName(row, file: true)) + (row.Kind == "DDS" ? ".dds" : ".bin"), "Restore",
-                        $"#{row.Index} · Restore to export. × hides this notice only.", row);
-            foreach (var gap in plan.Gaps)
-                if (gap.Key.Dds is Resource dds)
-                    Missing($"DDS #{dds.Index} · Missing {gap.Key.Map}" + (hidden(dds) ? " · Restore via Use" : ""), gap.Value);
+            {
+                if (hidden(row) || gaps?.Contains(row) == true) continue;
+                if (!heading) Add("Excluded by you", null);
+                heading = true;
+                Add(Clean(package.DisplayName(row, file: true)) + (row.Kind == "DDS" ? ".dds" : ".bin"), "Restore",
+                    $"#{row.Index} · Restore to export. × hides this notice only.", row);
+            }
+            if (gaps != null)
+                foreach (var source in gaps)
+                {
+                    var dds = source.Key;
+                    if (hidden(dds)) Add($"DDS #{dds.Index} · Restore via Use", "");
+                    else Add($"DDS #{dds.Index} · Excluded by you", "Restore",
+                        Clean(package.DisplayName(dds, file: true)) + ".dds · Restore to export. × hides this notice only.", dds);
+                    foreach (var group in source.GroupBy(g => g.Value, HashSet<Resource>.CreateSetComparer()))
+                        Missing("Missing maps · " + string.Join(", ", group.Select(g => g.Key.Map)), group.Key);
+                }
             if (selectedIndex >= 0 && selectedIndex < contents.Items.Count) contents.SelectedIndex = selectedIndex;
             if (top > 0 && top < contents.Items.Count) contents.TopIndex = top;
         }

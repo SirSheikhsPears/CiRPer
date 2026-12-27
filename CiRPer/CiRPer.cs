@@ -34,6 +34,9 @@ internal sealed partial class CiRPer : Form
     private readonly Label status = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
         AutoEllipsis = true, UseMnemonic = false };
     private readonly Label counter = new() { AutoSize = true, ForeColor = Secondary, Margin = new Padding(6, 3, 0, 0) };
+    private readonly FolderView folder;
+    private readonly Button back = ActionButton("‹ Folder", Headings);
+    private readonly Button saveBin = ActionButton("Export sample as BIN", Attention);
     private readonly Button open = ActionButton("Open CRP", ReaderBlue);
     private readonly Button export = ActionButton("Export Selected to ZIP", ReaderBlue);
     private readonly Button expand = ActionButton("Expand All", Headings);
@@ -50,7 +53,7 @@ internal sealed partial class CiRPer : Form
     private bool compactLinks;
     private readonly HashSet<string> uncheckedFiles = new();
     private readonly HashSet<Resource> dismissed = new();
-    private readonly HashSet<int> markedDds = new();
+    private readonly HashSet<int> markedDds = new(), markedPng = new();
     private TexturePreview viewer;
     private Resource pending;
     private int imageIndex;
@@ -81,12 +84,14 @@ internal sealed partial class CiRPer : Form
         zipTab.ForeColor = page == zip ? ZipAccent : ZipMuted;
         if (page == zip) ShowPlan();
         if (page == details) Describe();
+        else saveBin.Visible = false;
         if (page != preview) { picture.Image?.Dispose(); picture.Image = null; }
         ShowImage(page == details ? picked : null);
     }
 
     private void ShowImage(Resource row)
     {
+        if (row?.Protected == true) row = null;
         var image = row?.Layer == "record" && row.Type == 3 ? package?.TextureImage(row) : row;
         if (image?.Layer != "file" || image.Kind is not ("DDS" or "PNG" or "JPEG") ||
             package?.ImageSuffix(image) == null) image = null;
@@ -125,7 +130,8 @@ internal sealed partial class CiRPer : Form
                 if (window != null)
                 {
                     pending = null;
-                    window.Display(result);
+                    window.Display(result, Clean(source.DisplayName(request)), AdjacentTexture(-1) != null,
+                        AdjacentTexture(1) != null);
                 }
                 else
                 {
@@ -154,7 +160,7 @@ internal sealed partial class CiRPer : Form
                 SetThreadDpiAwarenessContext(new IntPtr(build >= 15063 ? -4 : -3));
             try
             {
-                viewer = new TexturePreview(Icon, (Size)thumbnail.Tag, NavigateTexture);
+                viewer = new TexturePreview(Icon, (Size)thumbnail.Tag, step => RequestTexture(AdjacentTexture(step)));
                 viewer.Disposed += (_, _) => { viewer = null; pending = null; };
                 viewer.Show();
             }
@@ -170,23 +176,21 @@ internal sealed partial class CiRPer : Form
 
     private void RequestTexture(Resource row)
     {
-        if (pending == row || (viewer.HasImage && package.Rows[imageIndex] == row)) return;
+        if (row == null || pending == row || (viewer.HasImage && package.Rows[imageIndex] == row)) return;
         imageIndex = package.Rows.IndexOf(row);
         pending = row;
         viewer.BeginImage();
         DecodePreview();
     }
 
-    private void NavigateTexture(int step)
+    private Resource AdjacentTexture(int step)
     {
         var rows = package.Rows;
         for (int i = imageIndex + step; i >= 0 && i < rows.Count; i += step)
             if (rows[i].Layer == "file" && rows[i].Kind is ("DDS" or "PNG" or "JPEG") &&
                 package.ImageSuffix(rows[i]) != null)
-            {
-                RequestTexture(rows[i]);
-                break;
-            }
+                return rows[i];
+        return null;
     }
 
     private void Message(string value, bool error = false)
@@ -200,11 +204,12 @@ internal sealed partial class CiRPer : Form
 
     private void UpdateCount()
     {
+        folder.Enabled = back.Enabled = saveBin.Enabled = !busy;
         tools.Enabled = package != null && !busy;
         open.Enabled = grid.Enabled = start.Enabled = !busy;
         file.Enabled = obj.Enabled = json.Enabled = maps.Enabled = package != null && !busy;
         constant.Enabled = calculated.Enabled = maps.Enabled && maps.Checked;
-        materialChoice.Enabled = zip.Enabled = !busy;
+        materialChoice.Enabled = zip.Enabled = !folder.Visible && !busy;
         export.Enabled = plan?.Count > 0 && !busy;
         int hidden = selected.Count == 0 ? 0 : selected.Count - shown.Count(selected.Contains);
         counter.Text = $"Results  {matches.Count:N0}     Inputs  {selected.Count:N0}" +
@@ -243,13 +248,15 @@ internal sealed partial class CiRPer : Form
         if (!oneFile || original?.Kind == "DDS")
         {
             markedDds.Clear();
-            foreach (var row in plan.Saved.Keys)
-                if (row.Layer == "file" && row.Kind == "DDS" && row.Index is int id) markedDds.Add(id);
-            if (oneFile) grid.Invalidate();
+            foreach (var item in plan.Saved)
+                if (item.Value.EndsWith(".dds", StringComparison.Ordinal) && item.Key.Index is int id) markedDds.Add(id);
         }
         zipTab.Text = $"ZIP Contents   ({plan.Count:N0})";
         if (!oneFile || png)
         {
+            markedPng.Clear();
+            foreach (var map in plan.Maps)
+                if (!plan.Omitted.Contains(map.Name) && map.Image.Index is int id) markedPng.Add(id);
             if (plan.Gaps.Count == 0)
             {
                 if (status.Tag != null) Message("");
@@ -272,6 +279,7 @@ internal sealed partial class CiRPer : Form
                 status.ForeColor = Attention;
             }
         }
+        if (oneFile && (png || original?.Kind == "DDS")) grid.Invalidate();
         ShowPlan(oneFile && !png);
         if (oneFile) export.Enabled = plan.Count > 0;
         else UpdateCount();
@@ -286,29 +294,69 @@ internal sealed partial class CiRPer : Form
         UpdateOutputs(path, original);
     }
 
-    private async Task LoadFile()
+    private void FolderMode(bool show)
     {
-        using var dialog = new OpenFileDialog { Filter = "Cities: Skylines (*.crp)|*.crp",
+        if (show)
+        {
+            viewer?.Close();
+            ShowImage(null);
+            Message("Select a file for evidence. Choose a CRP when several targets are listed.");
+        }
+        file.Visible = header.Visible = !show;
+        tools.Visible = grid.Visible = detailTab.Parent.Visible = export.Parent.Visible = !show;
+        details.Parent.Enabled = zip.Enabled = preview.Enabled = !show;
+        materialChoice.Visible = !show && plan?.Choices != null;
+        back.Visible = !show && package?.Origin.Owner.Single == false;
+        folder.Visible = show;
+        if (!show) SampleButton();
+    }
+
+    private void SampleButton() => saveBin.Visible = folder.Visible ? folder.Focused?.Sample == true :
+        details.Visible && CurrentRow?.CanSample == true;
+
+    private async Task LoadFile(bool archive = false)
+    {
+        using var dialog = new OpenFileDialog { Filter = archive ? "ZIP archive (*.zip)|*.zip" : "Cities: Skylines (*.crp)|*.crp",
             CheckFileExists = true, RestoreDirectory = true, DereferenceLinks = false };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         await LoadFile(dialog.FileName);
     }
 
-    private async Task LoadFile(string path)
+    private async Task LoadFile(string path, Workshop.Item target = null)
     {
         if (busy) return;
         busy = true;
         UpdateCount();
-        Message("Reading the index and data, checking hashes…");
+        Message("Reading the source and checking hashes…");
         try
         {
             Package next;
-            try { next = await Task.Run(() => Package.Open(path)); }
+            Workshop set;
+            try
+            {
+                if (target == null) (set, next) = await Task.Run(() => Workshop.Open(path));
+                else
+                {
+                    set = target.Owner;
+                    var from = folder.Focused;
+                    var current = package;
+                    next = await Task.Run(() => target.Inspect(from, current));
+                }
+            }
             catch (Exception e) when (e is System.IO.IOException or System.IO.InvalidDataException or
                 UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidOperationException or
                 OverflowException or System.Security.SecurityException)
             {
-                Message("Could not open CRP. " + e.Message, true);
+                Message("Could not open source. " + e.Message, true);
+                return;
+            }
+            if (IsDisposed || Disposing) return;
+            if (target != null && next == package)
+            {
+                FolderMode(false);
+                ShowImage(details.Visible ? picked : null);
+                if (plan?.Gaps.Count > 0) UpdateOutputs();
+                else Message("CRP inspector · read-only");
                 return;
             }
             viewer?.Close();
@@ -316,30 +364,38 @@ internal sealed partial class CiRPer : Form
             materialChoice.Items.Clear();
             materialChoice.Visible = false;
             ShowImage(picked = null);
-            grid.RowCount = 0;
+            listing = true;
             package = null;
+            grid.RowCount = 0;
+            listing = false;
             matches.Clear();
             shown.Clear();
             expanded.Clear();
+            expandable.Clear();
+            hiddenIssues.Clear();
             ClearSelection();
             plan = null;
             ShowPlan();
             zipTab.Text = "ZIP Contents   (0)";
             View(details);
             start.Visible = false;
-            tools.Visible = true;
             obj.Checked = json.Checked = maps.Checked = false;
             constant.Checked = true;
             calculated.Checked = false;
             search.Clear();
             filter.SelectedItem = "All";
+            if (target == null) folder.SetSource(set);
             package = next;
-            int images = 0, issues = 0, findings = 0, calls = 0, partial = 0, operations = 0;
+            FolderMode(next == null);
+            if (next == null) return;
+            int images = 0, issues = 0, high = 0, findings = 0, calls = 0, partial = 0, operations = 0;
             foreach (var row in next.Rows)
             {
+                set.Assess(next.Origin, row);
+                if (row.Priority != 0) issues++;
+                if (row.Priority == 2) high++;
                 if (row.PE == null) continue;
                 images++;
-                if (HasIssue(row)) issues++;
                 if (row.PE.Code is CodeInspection code)
                 {
                     if (code.Calls > 0) findings++;
@@ -350,15 +406,11 @@ internal sealed partial class CiRPer : Form
                 else if (row.PE.Kind != "NATIVE_PE") partial++;
             }
             string warnings = string.Join("   ", next.Warnings.Select(Clean));
-            bool invalid = next.Records.Any(r => r.Error != null);
-            bool review = issues != 0 || next.Rows.Any(r => r.PE == null && HasIssue(r) &&
-                (r.Value("review") != "Container interior not inspected" || !ConfirmedMetadata(r.Value("structure"))));
-            string summary = images == 0 ? "No PE detected in inspected data." :
-                $"PE images: {images}   ·   Images needing review: {issues}\n" +
-                $".NET assemblies with findings: {findings}   ·   Matching call sites: {calls}   ·   Incomplete IL analyses (incl. unresolved CLI): {partial}";
+            string summary = $"PE images: {images}   ·   " + ReviewCount(issues, high);
+            if (images != 0)
+                summary += $"\n.NET assemblies with findings: {findings}   ·   Matching call sites: {calls}   ·   Incomplete IL analyses (incl. unresolved CLI): {partial}";
             if (operations != 0) summary += "\nOperations found · " + CodeInspection.Describe(operations);
-            string guidance = review ? "See Needs review." : "";
-            if (review) summary += " " + guidance;
+            summary += "\n" + ScopeNote;
             string prefix = $"{Clean(next.FileName)}   ·   CRAP v{next.Version}   ·   {next.Size:N0} B   ·   Data at {next.DataStart}   ·   MD5 {next.Matched}/{next.Records.Count}\n" +
                 $"Package  {Clean(next.Name)}   ·   Version {next.PackageVersion}   ·   Main asset  {Clean(next.Main)}\n" +
                 "SHA-256  " + next.Sha256 + "\n";
@@ -367,25 +419,56 @@ internal sealed partial class CiRPer : Form
             header.SelectionFont = Font;
             header.SelectionColor = Primary;
             header.Select(0, summary.Length);
-            header.SelectionColor = invalid || findings != 0 ? Warning :
-                review || warnings.Length > 0 ? Attention : Primary;
+            header.SelectionColor = high != 0 ? Warning :
+                issues != 0 || warnings.Length > 0 ? Attention : Primary;
             if (warnings.Length > 0)
             {
                 header.Select(prefix.Length + summary.Length + 1, warnings.Length);
-                header.SelectionColor = invalid ? Warning : Attention;
+                header.SelectionColor = Attention;
             }
             header.Select(0, 0);
             header.ScrollToCaret();
             ShowRows();
-            if (warnings.Length > 0 || findings != 0 || partial != 0)
+            if (warnings.Length > 0 || issues != 0)
             {
                 Message((findings == 0 && partial == 0 ? "" :
                     $"IL findings in {findings} assemblies · Incomplete IL analyses (incl. unresolved CLI): {partial}. ") +
-                    guidance + " " + warnings);
-                status.ForeColor = invalid ? Warning : Attention;
+                    (issues != 0 ? "See Needs review. " : "") + warnings);
+                status.ForeColor = high != 0 ? Warning : Attention;
             }
             else Message("ZIP includes hidden selections. Deselect All clears all selections.");
         }
+        finally { busy = false; UpdateCount(); }
+    }
+
+    internal const string ScopeNote = "Priority is not a malware verdict. Static links do not verify code safety.";
+    internal static string ReviewCount(int total, int high) => $"Needs review {total} ({high} high risk)";
+
+    private async Task SaveSample()
+    {
+        var item = folder.Visible ? folder.Focused : package?.Origin;
+        var row = folder.Visible ? null : CurrentRow;
+        if (busy || item == null || !saveBin.Visible) return;
+        string range = row == null ? $"Whole file [0, {item.Size})" :
+            $"CRP {row.Index?.ToString() ?? "gap"} · {row.Layer} · {Clean(row.Name)} [{row.Offset}, {row.End})\n" +
+            (row.Value("boundary") ?? "Complete selected range. May contain additional data.");
+        string prompt = $"{Clean(item.Owner.Title)} · entry #{item.Id}\n{Clean(item.Name)}\n{range}\n" +
+            Clean(Workshop.Reason(item, row)) + "\n\nsample.bin + manifest.json\n" +
+            "Original bytes may be harmful. BIN does not neutralize code. Save a separate local analysis ZIP?";
+        if (MessageBox.Show(this, prompt, "Export sample as BIN", MessageBoxButtons.OKCancel,
+            MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+        using var dialog = new SaveFileDialog { DefaultExt = "zip", Filter = "Analysis ZIP (*.zip)|*.zip",
+            FileName = "analysis.zip", RestoreDirectory = true, OverwritePrompt = false, DereferenceLinks = false };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        string path = dialog.FileName;
+        busy = true;
+        UpdateCount();
+        try
+        {
+            await Task.Run(() => Workshop.SaveSample(path, item, row));
+            Message("Analysis ZIP saved. sample.bin SHA-256 verified. Treat the original bytes as untrusted.");
+        }
+        catch (Exception e) { Message("Sample export failed. " + e.Message, true); }
         finally { busy = false; UpdateCount(); }
     }
 

@@ -11,6 +11,7 @@ internal sealed class TexturePreview : Form
 {
     private readonly Action<int> navigate;
     private readonly Button minus = ActionButton("−", Headings), plus = ActionButton("+", Headings);
+    private readonly Button previous = ActionButton("Previous Texture", Headings), next = ActionButton("Next Texture", Headings);
     private readonly Label percent = new() { TextAlign = ContentAlignment.MiddleCenter };
     private Bitmap image;
     private Font barFont;
@@ -37,9 +38,11 @@ internal sealed class TexturePreview : Form
         var screen = Screen.FromPoint(Cursor.Position);
         var work = screen.WorkingArea;
         Location = work.Location;
-        minus.AutoSize = plus.AutoSize = false;
-        minus.Padding = plus.Padding = System.Windows.Forms.Padding.Empty;
-        Controls.AddRange(new Control[] { minus, percent, plus });
+        minus.AutoSize = plus.AutoSize = previous.AutoSize = next.AutoSize = false;
+        minus.Padding = plus.Padding = previous.Padding = next.Padding = System.Windows.Forms.Padding.Empty;
+        Controls.AddRange(new Control[] { minus, percent, plus, previous, next });
+        previous.Click += (_, _) => navigate(-1);
+        next.Click += (_, _) => navigate(1);
         minus.Click += (_, _) => Zoom(0.8f, Center);
         plus.Click += (_, _) => Zoom(1.25f, Center);
         int dpi = Environment.OSVersion.Version.Build >= 14393 ? (int)GetDpiForWindow(Handle) : DeviceDpi;
@@ -56,11 +59,14 @@ internal sealed class TexturePreview : Form
     {
         int side = Math.Max(24, 34 * dpi / 96);
         var prior = barFont;
-        minus.Font = plus.Font = percent.Font = barFont = new Font("Segoe UI", 13f * dpi / 96, GraphicsUnit.Pixel);
+        minus.Font = plus.Font = percent.Font = previous.Font = next.Font = barFont = new Font("Segoe UI", 13f * dpi / 96, GraphicsUnit.Pixel);
         prior?.Dispose();
         minus.SetBounds(0, 0, side, side);
         percent.SetBounds(side, 0, 3 * side, side);
         plus.SetBounds(4 * side, 0, side, side);
+        previous.SetBounds(5 * side, 0, 4 * side, side);
+        next.SetBounds(9 * side, 0, 4 * side, side);
+        MinimumSize = SizeFromClientSize(new Size(next.Right, 2 * side));
     }
 
     protected override void WndProc(ref Message m)
@@ -84,13 +90,18 @@ internal sealed class TexturePreview : Form
     {
         image?.Dispose();
         image = null;
+        Text = "Texture Preview";
+        previous.Enabled = next.Enabled = false;
         percent.Text = "…";
         Invalidate();
     }
 
-    internal void Display(Bitmap result)
+    internal void Display(Bitmap result, string name, bool canGoBack, bool canGoForward)
     {
         image = result;
+        Text = result?.Tag is Size size ? $"{name} · {size.Width} × {size.Height} — Texture Preview" : name + " · Unavailable";
+        previous.Enabled = canGoBack;
+        next.Enabled = canGoForward;
         if (image == null) percent.Text = "Unavailable";
         else if (image.Size != resolution)
         {

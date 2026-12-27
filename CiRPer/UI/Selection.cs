@@ -8,6 +8,7 @@ internal sealed partial class CiRPer
         excluded.Clear();
         dismissed.Clear();
         markedDds.Clear();
+        markedPng.Clear();
         uncheckedFiles.Clear();
         selected.Clear();
     }
@@ -25,7 +26,7 @@ internal sealed partial class CiRPer
     {
         if (busy || i < 0 || i >= shown.Count) return;
         var item = shown[i];
-        if (!item.CanExport) { Message("No valid byte range to export.", true); return; }
+        if (!item.CanExport) { Message(item.Protected ? "Protected range excluded from ordinary ZIP." : "No valid byte range to export.", true); return; }
         if (selected.Contains(item))
         {
             if (plan != null) uncheckedFiles.Remove(plan.Paths[item]);
