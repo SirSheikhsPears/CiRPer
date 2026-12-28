@@ -109,7 +109,17 @@ internal sealed partial class Package
         => (key, wire) switch
     {
         ("m_UnlockMilestone", "CombinedMilestone") when owner is "NetInfo" => ("Unlock Milestone", "Properties", 0),
-        ("m_UnlockMilestone", "ManualMilestone") when owner is "NetInfo" => ("Unlock Milestone", "Properties", 0),
+        ("m_UnlockMilestone", "ManualMilestone" or "MilestoneInfo") when owner is "NetInfo" => ("Unlock Milestone", "Properties", 0),
+        ("m_colors", "CitizenColors") when owner is "JoggerAI" or "RaceCitizenAI" or "ParadeGroupInfo" =>
+            ("Colors", "", owner == "ParadeGroupInfo" ? 10 : owner == "RaceCitizenAI" ? 3 : 0),
+        ("m_colorSets", "CitizenColors+ColorSet[]") when owner == "CitizenColors" => ("Color Sets", "", 1),
+        ("m_vehicle", "ParadeGroupInfo+Vehicle") when owner == "ParadeGroupInfo" => ("Vehicle", "", 11),
+        ("m_variations", "CitizenInfo[]") when owner == "ParadePerformerAI" => ("Variations", "", 11),
+        ("m_leftAngleLimit", "System.Single") when owner == "ViewpointMarkerConfig" => ("Left Angle Limit", "Viewpoint Marker", 1),
+        ("m_rightAngleLimit", "System.Single") when owner == "ViewpointMarkerConfig" => ("Right Angle Limit", "Viewpoint Marker", 2),
+        ("m_upAngleLimit", "System.Single") when owner == "ViewpointMarkerConfig" => ("Up Angle Limit", "Viewpoint Marker", 3),
+        ("m_downAngleLimit", "System.Single") when owner == "ViewpointMarkerConfig" => ("Down Angle Limit", "Viewpoint Marker", 4),
+        ("m_defaultZoom", "System.Single") when owner == "ViewpointMarkerConfig" => ("Default Zoom", "Viewpoint Marker", 5),
         ("m_accumulateSnow", "System.Boolean") when owner is "NetAI fields" or "RoadBaseAI" =>
             ("Accumulate Snow", "Properties", 2),
         ("m_agePhase", "Citizen+AgePhase") when owner is "CitizenInfo" => ("Age phase", "", -1),
@@ -637,6 +647,46 @@ internal sealed partial class Package
 
     private static readonly System.Collections.Generic.Dictionary<string, string[]> FlagNames = new()
     {
+        ["NetInfo+LaneType"] = new string[]
+        {
+            "Vehicle", "Pedestrian", "Parking", "PublicTransport", "CargoVehicle", "TransportVehicle",
+            "EvacuationTransport", "Tour",
+        },
+        ["VehicleInfo+VehicleCategoryPart1"] = new string[]
+        {
+            "Bicycle", "PassengerCar", "CargoTruck", "Bus", "Trolleybus", "Taxi", "PassengerPlane",
+            "CargoPlane", "PrivatePlane", "PassengerCopter", "PassengerBalloon", "PassengerBlimp",
+            "PassengerShip", "CargoShip", "PassengerFerry", "FishingBoat", "PassengerTrain", "CargoTrain",
+            "MetroTrain", "Monorail", "Tram", "CableCar",
+        },
+        ["VehicleInfo+VehicleCategoryPart2"] = new string[]
+        {
+            "Ambulance", "Hearse", "Police", "Disaster", "FireTruck", "PostTruck", "GarbageTruck",
+            "MaintenanceTruck", "ParkTruck", "SnowTruck", "VacuumTruck", "AmbulanceCopter", "FireCopter",
+            "PoliceCopter", "DisasterCopter", "Rocket", "Meteor", "Vortex", "BankTruck", "RaceCar",
+        },
+        ["NetNode+Flags"] = new string[]
+        {
+            "Created", "Deleted", "Original", "Disabled", "End", "Middle", "Bend", "Junction", "Moveable",
+            "Untouchable", "Outside", "Temporary", "Double", "Fixed", "OnGround", "Ambiguous", "Water",
+            "Sewage", "ForbidLaneConnection", "Underground", "Transition", "LevelCrossing", "OneWayOut",
+            "TrafficLights", "OneWayIn", "Heating", "Electricity", "Collapsed", "DisableOnlyMiddle",
+            "AsymForward", "AsymBackward", "CustomTrafficLights",
+        },
+        ["NetSegment+Flags"] = new string[]
+        {
+            "Created", "Deleted", "Original", "Collapsed", "Invert", "Untouchable", "End", "Bend",
+            "WaitingPath / CombustionBan", "PathFailed", "PathLength", "AccessFailed", "TrafficStart",
+            "TrafficEnd", "CrossingStart", "CrossingEnd", "StopRight", "StopLeft", "StopRight2", "StopLeft2",
+            "HeavyBan", "Blocked", "Flooded", "BikeBan", "CarBan", "AsymForward", "AsymBackward", "CustomName",
+            "NameVisible1", "NameVisible2", "YieldStart", "YieldEnd",
+        },
+        ["NetLane+Flags"] = new string[]
+        {
+            "Created", "Deleted", "Inverted", "JoinedJunction", "Forward", "Left", "Right", "Merge", "Stop",
+            "Stop2", "YieldStart", "YieldEnd", "StartOneWayLeft", "StartOneWayRight", "EndOneWayLeft",
+            "EndOneWayRight",
+        },
         ["ItemClass+Availability"] = new string[]
         {
             "Game", "MapEditor", "AssetEditor", "ThemeEditor", "ScenarioEditor", null, null, null,
@@ -699,6 +749,29 @@ internal sealed partial class Package
 
     private static string NamedValue(string type, int value) => (type, value) switch
     {
+        ("NetInfo+LaneType", 0) => "None",
+        ("NetInfo+LaneType", 255) => "All",
+        ("NetInfo+Direction", 0) => "None",
+        ("NetInfo+Direction", 1) => "Forward",
+        ("NetInfo+Direction", 2) => "Backward",
+        ("NetInfo+Direction", 3) => "Both",
+        ("NetInfo+Direction", 12) => "Avoid",
+        ("NetInfo+Direction", 7) => "AvoidBackward",
+        ("NetInfo+Direction", 11) => "AvoidForward",
+        ("NetInfo+Direction", 15) => "AvoidBoth",
+        ("VehicleInfo+VehicleCategoryPart1", 0) => "None",
+        ("VehicleInfo+VehicleCategoryPart1", -1) => "All",
+        ("VehicleInfo+VehicleCategoryPart2", 0) => "None",
+        ("VehicleInfo+VehicleCategoryPart2", -1) => "All",
+        ("NetNode+Flags", 0) => "None",
+        ("NetNode+Flags", -1) => "All",
+        ("NetSegment+Flags", 0) => "None",
+        ("NetSegment+Flags", -1) => "All",
+        ("NetLane+Flags", 0) => "None",
+        ("NetLane+Flags", -1) => "All",
+        ("NetLaneProps+ColorMode", 0) => "Default",
+        ("NetLaneProps+ColorMode", 1) => "StartState",
+        ("NetLaneProps+ColorMode", 2) => "EndState",
         ("Citizen+AgePhase", _) => value switch
         {
             0 => "Child", 1 or 2 => "Teen", 3 or 4 or 5 => "Young", 6 or 7 or 8 or 9 => "Adult",

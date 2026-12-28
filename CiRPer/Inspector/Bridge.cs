@@ -106,19 +106,20 @@ internal sealed partial class Workshop
             foreach (var group in candidates)
             {
                 if (!paths.TryGetValue(group.Key, out bool complete)) continue;
-                if (!complete || group.Skip(1).Any())
+                bool multiple = group.Skip(1).Any();
+                if (!complete || multiple)
                 {
-                    bundle.Ambiguous = true;
+                    bundle.Ambiguous |= multiple;
                     foreach (var candidate in group.Take(128))
                         bundle.Link(candidate.File, "Candidate · " + candidate.File.Name, false);
-                    bundle.Review(group.Key + " · unresolved graph or multiple CAL targets.");
+                    if (multiple) bundle.Review(group.Key + " · multiple CAL targets.");
                     continue;
                 }
                 var asset = group.First().File;
                 string proof = "CAL rule · same directory, BuildingInfo + renderer, " + group.Key +
                     " · loader installation and playback not verified.";
                 bundle.Link(asset, proof);
-                asset.Link(bundle, proof);
+                asset.Note(bundle.Name + " · " + proof);
                 linked = true;
             }
             if (!linked) bundle.Note("No confirmed CAL pairing in this selection.");
@@ -467,7 +468,7 @@ internal sealed partial class Workshop
                     {
                         component.Skip(44);
                         component.Skip(component.Count(12) * 12);
-                        component.Skip(52);
+                        component.Skip(56); // Static batch, three PPtrs, sorting, quality and aligned flags.
                         long mesh = Pointer(component);
                         file.Note($"GameObject {go} → SkinnedMeshRenderer {id} → Mesh {mesh} · {TextAt(ObjectAt(mesh, 43))}");
                         rendered = true;

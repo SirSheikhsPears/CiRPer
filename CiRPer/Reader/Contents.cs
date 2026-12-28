@@ -34,11 +34,25 @@ internal sealed partial class Package
         return "UNKNOWN";
     }
 
+    private ILookup<string, Resource> recordsByName, recordsBySum;
+    private ILookup<(int? Index, string Name), Resource> typedParts;
+
+    private Resource LocalPrefab(string name, string type)
+    {
+        if (Version < 3) return null;
+        var matches = recordsByName[name];
+        var target = matches.FirstOrDefault();
+        if (!Valid(target, 1) || target.Warning != null || target.Value("name") != name || matches.Count() != 1)
+            return null;
+        typedParts ??= Rows.Where(c => c.Kind == "COMPONENT").ToLookup(c => (c.Index, c.Name));
+        return typedParts[(target.Index, type)].Count() == 1 ? target : null;
+    }
+
     private void Classify(Action<Resource, string, string> note)
     {
         // Resolve only within this CRP, after both endpoints have been checked.
-        var sums = Records.ToLookup(r => r.Value("stored"), StringComparer.OrdinalIgnoreCase);
-        var names = Records.ToLookup(r => r.Name, StringComparer.Ordinal);
+        var sums = recordsBySum = Records.ToLookup(r => r.Value("stored"), StringComparer.OrdinalIgnoreCase);
+        var names = recordsByName = Records.ToLookup(r => r.Name, StringComparer.Ordinal);
         bool Unique(Resource r) => !names[r.Name].Skip(1).Any() && !sums[r.Value("stored")].Skip(1).Any();
         bool Complete(Resource r) => r.Error == null && r.Warning == null && !r.Info.ContainsKey("linkIssue");
         foreach (var source in Records)
@@ -140,21 +154,51 @@ internal sealed partial class Package
         }
     }
 
+    private string AssetReference(Resource source, string key, string value, bool technical = false)
+    {
+        var hit = recordsBySum[value].FirstOrDefault();
+        string issue = value.Length == 0 ? "Not assigned" :
+            Version < 3 ? "Legacy reference" :
+            value.Length != 32 ? "Invalid reference length" :
+            !source.IsDescription ? "Incomplete or unconfirmed description" :
+            hit == null ? "No local match" :
+            recordsBySum[value].Count() != 1 || recordsByName[hit.Name].Count() != 1 ? "Multiple possible matches" :
+            hit.Value("stored") != value ? "Inexact checksum" :
+            hit.Error != null || hit.Warning != null ? "Incomplete or invalid target" :
+            key switch
+            {
+                "assetRef" when source.Prefab != hit => !CompleteReferences(source)
+                    ? "Invalid or repeated asset link or type" : "No unique compatible game object",
+                "userDataRef" when source.Value("target") != "#" + hit.Index => "Invalid or ambiguous user data link",
+                "imageRef" or "steamPreviewRef" when source.Info.ContainsKey(key + "Invalid") => "Invalid or repeated image link",
+                "imageRef" or "steamPreviewRef" when hit.Type != 3 || hit.Value("root") != "ColossalFramework.Importers.Image"
+                    => "Target is not an asset image",
+                _ => null
+            };
+        return technical ? value + " → " + (issue ?? $"#{hit.Index} · {hit.Kind}") : issue ?? Caption(hit.Name) ?? "Linked";
+    }
+
     // Only the requested record is revisited. Native owns all field boundaries.
-    internal void DescribeFields(Resource row, Action<string, string> write)
+    internal void DescribeFields(Resource row, Action<string, string> write, Func<int, int, bool> showMods = null)
     {
         var record = Records[row.Index.Value];
-        int budget = 65536, lines = 1024;
+        // Reserve one Display limit line, including the tab and newline.
+        const int chars = 65536 - 41, rows = 1024 - 1;
+        int budget = chars, lines = rows;
+        bool TryWrite(string label, string value)
+        {
+            int cost = label.Length + value.Length + 2;
+            if (cost >= budget || lines == 0) return false;
+            budget -= cost;
+            lines--;
+            write(label, value);
+            return true;
+        }
         void Add(string label, string value)
         {
-            if (budget <= 0) return;
-            budget -= label.Length + value.Length + 2;
-            if (--lines < 0 || budget <= 0)
-            {
-                write("Display limit", "Remaining entries omitted.");
-                budget = 0;
-            }
-            else write(label, value);
+            if (budget <= 0 || TryWrite(label, value)) return;
+            write("Display limit", "Remaining entries omitted.");
+            budget = 0;
         }
 
         string root = record.Value("root");
@@ -180,8 +224,17 @@ internal sealed partial class Package
         }
 
         var numbers = record.IsDescription ? new Dictionary<string, string>() : null;
-        ILookup<string, Resource> sums = null, names = null;
-        ILookup<int?, Resource> components = null;
+        bool description = record.Type == 103 && root == "CustomAssetMetaData" && row == record;
+        int named = 0, empty = 0;
+        List<(int Field, int Start, int Size)> modLists = null;
+        // Hold only the bounded field output until all completed mod lists are known.
+        var output = write;
+        List<(string Label, string Value)> fields = null;
+        if (description && showMods != null && record.Info.ContainsKey("mods"))
+        {
+            fields = new();
+            write = (label, value) => fields.Add((label, value));
+        }
         string Reference(string type, string key, string value)
         {
             bool asset = type == "ColossalFramework.Packaging.Package+Asset";
@@ -190,36 +243,34 @@ internal sealed partial class Package
             if (type is "NetInfo" or "BuildingInfo" or "TreeInfo" or "VehicleInfo" or "PropInfo" or "CitizenInfo")
             {
                 if (value.Length == 0) return "(empty reference)";
-                names ??= Records.ToLookup(t => t.Name, StringComparer.Ordinal);
-                components ??= Rows.Where(c => c.Kind == "COMPONENT").ToLookup(c => c.Index);
-                var local = names[value].FirstOrDefault();
-                return Version >= 3 && names[value].Count() == 1 && Valid(local, 1) && local.Warning == null &&
-                    components[local.Index].Count(c => c.Name == type) == 1
+                return LocalPrefab(value, type) is Resource local
                     ? $"{value} → #{local.Index} · local name" : value + " → unresolved locally";
             }
+            if (asset && root == "CustomAssetMetaData") return AssetReference(record, key, value, true);
             if (!asset && !gen && kind < 1) return value.Length == 0 ? "(empty string)" : value;
             if (value.Length == 0) return "(empty reference)";
             if (Version < 3 || value.Length != 32) return value + " → unresolved";
-            sums ??= Records.ToLookup(t => t.Value("stored"), StringComparer.OrdinalIgnoreCase);
-            names ??= Records.ToLookup(t => t.Name, StringComparer.Ordinal);
-            var target = sums[value].FirstOrDefault();
-            if (target == null || sums[value].Count() != 1 || names[target.Name].Count() != 1 ||
+            var target = recordsBySum[value].FirstOrDefault();
+            if (target == null || recordsBySum[value].Count() != 1 || recordsByName[target.Name].Count() != 1 ||
                 target.Value("stored") != value || target.Error != null || target.Warning != null ||
                 (gen && (target.Type != 1 || target.Value("root") != type)) ||
-                (kind > 0 && !Valid(target, kind)) ||
-                (asset && root == "CustomAssetMetaData" && (key switch
-                {
-                    "assetRef" => record.Prefab != target,
-                    "userDataRef" => record.Value("target") != "#" + target.Index,
-                    "imageRef" or "steamPreviewRef" => record.Info.ContainsKey(key + "Invalid") ||
-                        target.Type != 3 || target.Value("root") != "ColossalFramework.Importers.Image",
-                    _ => false
-                }))) return value + " → unresolved";
+                (kind > 0 && !Valid(target, kind))) return value + " → unresolved";
             return $"{value} → #{target.Index} · {target.Kind}";
         }
 
         void Field(int offset, string owner, int index, string key, string type, int start, int size, string literal)
         {
+            if (description && index >= 0)
+            {
+                if (type == null) empty++;
+                else named++;
+                if (fields != null && key == "mods" && type == "ModInfo[]")
+                {
+                    modLists ??= new();
+                    modLists.Add((index, start, size));
+                    return;
+                }
+            }
             if (budget <= 0 || row != record && record.Offset + offset != row.Offset) return;
             if (index < 0)
             {
@@ -264,7 +315,19 @@ internal sealed partial class Package
                 if (count > 256) Add("List limit", $"First 256 of {count} · {count - 256} omitted");
                 return;
             }
-            string scalar = Scalar(type, value);
+            string scalar;
+            if (description && type is ("ItemClass+Service" or "ItemClass+SubService" or "VehicleInfo+VehicleType"))
+            {
+                int n = value.I32();
+                scalar = $"{n} · {Definition(type, n) ?? "Unrecognized setting"}";
+            }
+            else if (description && ((key is ("width" or "length") && type == "System.Int32") ||
+                (key == "level" && type == "ItemClass+Level")))
+            {
+                int n = value.I32();
+                scalar = n == -1 ? "-1 · not specified" : n.ToString();
+            }
+            else scalar = Scalar(type, value);
             if (measure && !numbers.ContainsKey(key)) numbers.Add(key, scalar);
             Add(label, type + " · " + scalar);
         }
@@ -293,7 +356,10 @@ internal sealed partial class Package
                 case "UnityEngine.Texture2D": return $"{value.I32()} bytes";
                 case "ColossalFramework.UI.UITextureAtlas": return $"{value.Str(1024)} · {value.Length} B";
                 case "MessageInfo": return string.Join(" · ", Enumerable.Range(0, 4).Select(_ => "\"" + value.Str(4096) + "\""));
-                case "CustomAssetMetaData+Type": return $"{value.I32()} · {record.Value("assetType")}";
+                case "CustomAssetMetaData+Type":
+                    string kind = record.Info.TryGetValue("assetType", out var tag) && tag is string name &&
+                        CompleteReferences(record) ? name : "Unconfirmed type";
+                    return $"{value.I32()} · {kind}";
                 default: return value.Length == 4 ? $"{value.I32()} (raw)" : $"{value.Length} B · unresolved";
             }
         }
@@ -324,12 +390,55 @@ internal sealed partial class Package
         }
 
         Native.Inspect(new Reader(data, record.Offset, record.Size), Version, Links, out _, out _, Field);
+        if (description && record.Info.TryGetValue("fields", out var total) && total is int slots)
+            Add("Description fields", $"{slots} stored positions · {named} named fields read · " +
+                $"{empty} unnamed empty positions · {slots - named - empty} unread");
         if (record.Warning != null) Add("Partial read", record.Warning);
         else if (budget > 0) Add("Field scope", "Unlisted names are absent from the decoded field tables. Null slots have no names.");
         if (record.Info.ContainsKey("resourceReferencesPartial") || record.Info.ContainsKey("assetLinksPartial"))
             Add("Links", "Partial · invalid, repeated or limited references.");
         if (numbers != null && budget > 0)
             CompareModels(record, numbers, Add);
+        if (fields == null) return;
+
+        // Reserve five lines per list: heading and gap (31),
+        // explanation (85), range (50) and omission count (50).
+        write = output;
+        bool truncated = budget == 0;
+        int lists = Math.Min(modLists?.Count ?? 0, (rows - 1) / 5);
+        int omitted = (modLists?.Count ?? 0) - lists;
+        budget = chars - 216 * lists;
+        lines = rows - 5 * lists;
+        if (omitted > 0)
+        {
+            budget -= 46;
+            lines--;
+        }
+        foreach (var field in fields)
+            Add(field.Label, field.Value);
+        if (truncated) budget = 0;
+        for (int i = 0; i < lists; i++)
+        {
+            var list = modLists[i];
+            var mods = new Reader(data, record.Offset + list.Start, list.Size);
+            int count = mods.I32();
+            bool expanded = showMods(list.Field, count);
+            write("Saved list", "Recorded in this CRP. No requirement or link to a folder file is implied.");
+            if (!expanded) continue;
+            write($"[{list.Field}] mods", $"ModInfo[] · {list.Size} B at +{list.Start}");
+            int shown = 0;
+            while (shown < Math.Min(count, 256) && budget > 0 && lines > 0)
+            {
+                string name = mods.Str(4096);
+                ulong id = unchecked((ulong)mods.I64());
+                string prefix = name.Length == 0 || name == id.ToString() ? "" : name + " · ";
+                if (!TryWrite($"[{shown}]", prefix + (id is 0 or ulong.MaxValue
+                    ? $"No usable Workshop ID (stored {id})" : $"Workshop ID {id}"))) break;
+                shown++;
+            }
+            if (shown < count) write("List limit", $"Showing {shown} of {count} · {count - shown} omitted");
+        }
+        if (omitted > 0) write("List limit", $"{omitted} additional mod lists omitted.");
     }
 
     private void CompareModels(Resource metadata, Dictionary<string, string> numbers, Action<string, string> write)

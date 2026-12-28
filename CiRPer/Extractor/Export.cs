@@ -30,7 +30,7 @@ internal sealed partial class Package
         if (row.Layer != "file" || row.NeedsReview || row.Index is not int id ||
             row.Info.ContainsKey("partialPE") || row.Info.ContainsKey("containsPE")) return null;
         var owner = Records[id];
-        if (owner.NeedsReview || owner.Info.ContainsKey("partialPE") || owner.Info.ContainsKey("containsPE")) return null;
+        if (!owner.CanExport || owner.NeedsReview || owner.Info.ContainsKey("partialPE") || owner.Info.ContainsKey("containsPE")) return null;
         return row.Kind switch
         {
             "JPEG" => ".jpg",
@@ -88,7 +88,7 @@ internal sealed partial class Package
 
         internal ZipPlan(Package package, HashSet<Resource> selected, HashSet<Resource> manual,
             HashSet<Resource> excluded, bool obj, bool json, bool maps, bool constant, bool calculateZ,
-            ZipPlan previous, int choice, HashSet<string> uncheckedFiles)
+            ZipPlan previous, int? choice, HashSet<string> uncheckedFiles)
         {
             Manual = new HashSet<Resource>(manual);
             Originals = new Resource[selected.Count];
@@ -151,18 +151,16 @@ internal sealed partial class Package
                 string path = "derived/" + name;
                 Derived.Add((row, path, role, row.Type == 4 ? $"obj:{row.Index}" : path));
             }
+            var last = previous?.PausedChoice;
+            if (choice is int index && previous?.Choices != null)
+                last = index >= 0 && index < previous.Choices.Length ? previous.Choices[index] : null;
+            if (last.HasValue && manual.Contains(last.Value.Image)) PausedChoice = last;
             if (materialSelected || loose != null)
             {
                 Constant = constant;
                 CalculateZ = calculateZ;
                 Guide = "README.txt";
-                package.PlanMaps(this, roots, loose, previous, choice, uncheckedFiles);
-            }
-            if (previous != null && (!maps || Choices == null && loose?.Count == 0))
-            {
-                var last = previous.Choices != null && choice >= 0 && choice < previous.Choices.Length
-                    ? previous.Choices[choice] : previous.PausedChoice;
-                if (last.HasValue && manual.Contains(last.Value.Image)) PausedChoice = last;
+                package.PlanMaps(this, roots, loose, previous, uncheckedFiles);
             }
             SelectOutputs(uncheckedFiles);
         }

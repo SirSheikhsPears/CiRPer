@@ -19,7 +19,6 @@ internal sealed partial class CiRPer
         selected.UnionWith(manual);
         package.IncludeLinks(manual, selected, excluded);
         Replan(added);
-        if (details.Visible) Describe();
     }
 
     private void Toggle(int i)

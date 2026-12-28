@@ -289,6 +289,8 @@ internal sealed partial class Workshop
             codeGap ??= "Incomplete dependency tables. A consumer may be missing.";
         foreach (var n in codeNodes)
         {
+            if (n.Linked && !n.File.IsCrp && n.File.CodeRole != true)
+                n.File.CodeRole = n.Layer == "file" && n.Offset == 0;
             if (n.Linked || n.Gap != null) continue;
             if (n.PE.Kind != "DOTNET" && n is not { Offset: 0, Layer: "file", PE.Kind: "NATIVE_PE" }) continue;
             if (codeGap != null) n.Missing(codeGap);

@@ -25,7 +25,7 @@ internal sealed partial class CiRPer : Form
     {
         Dock = DockStyle.Fill, ReadOnly = true, DetectUrls = false, EnableAutoDragDrop = false,
         BackColor = Surface, ForeColor = Primary, BorderStyle = BorderStyle.None,
-        ScrollBars = RichTextBoxScrollBars.Vertical, WordWrap = true
+        ScrollBars = RichTextBoxScrollBars.Both
     };
     private readonly ComboBox filter = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 158,
         FlatStyle = FlatStyle.Flat, BackColor = Surface, ForeColor = Primary, DrawMode = DrawMode.OwnerDrawFixed };
@@ -49,7 +49,6 @@ internal sealed partial class CiRPer : Form
         DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Canvas,
         ForeColor = Primary, AccessibleName = "Select material" };
     private Resource detailOwner;
-    private bool compactLinks;
     private readonly HashSet<string> uncheckedFiles = new();
     private readonly HashSet<Resource> dismissed = new();
     private readonly HashSet<int> markedDds = new(), markedPng = new();
@@ -217,12 +216,12 @@ internal sealed partial class CiRPer : Form
         grid.Invalidate();
     }
 
-    private void Replan(Resource added = null)
+    private void Replan(Resource added = null, int? choice = null)
     {
         if (package == null) return;
         var previous = plan;
         plan = new Package.ZipPlan(package, selected, manual, excluded, obj.Checked, json.Checked,
-            maps.Checked, constant.Checked, calculated.Checked, previous, materialChoice.SelectedIndex - 1, uncheckedFiles);
+            maps.Checked, constant.Checked, calculated.Checked, previous, choice, uncheckedFiles);
         if (previous?.Choices != plan.Choices)
         {
             materialChoice.Items.Clear();
@@ -280,6 +279,7 @@ internal sealed partial class CiRPer : Form
         }
         if (oneFile && (png || original?.Kind == "DDS")) grid.Invalidate();
         ShowPlan(oneFile && !png);
+        if (details.Visible && (hasLinks || toggled.Contains("technical"))) Describe();
         if (oneFile) export.Enabled = plan.Count > 0;
         else UpdateCount();
     }

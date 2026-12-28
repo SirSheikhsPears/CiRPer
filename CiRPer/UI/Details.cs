@@ -32,7 +32,9 @@ internal sealed partial class CiRPer
         r.Protected || r.Info.ContainsKey("assessment") || r.Value("classification") == "Unresolved content" ||
         r.Info.ContainsKey("content") || r.Info.ContainsKey("aiAssembly") ? Primary : Normal;
 
-    private readonly HashSet<string> opened = new();
+    private readonly HashSet<string> toggled = new();
+    private bool hasLinks;
+    private Dictionary<int, string> itemText;
     private readonly List<(int Start, int End, string Key)> headings = new();
     private Package.AssetCard card;
 
@@ -41,7 +43,8 @@ internal sealed partial class CiRPer
         foreach (var item in headings)
             if (position >= item.Start && position <= item.End)
             {
-                if (!opened.Add(item.Key)) opened.Remove(item.Key);
+                if (!toggled.Add(item.Key)) toggled.Remove(item.Key);
+                else if (item.Key == "properties") toggled.RemoveWhere(k => k.StartsWith("properties/", StringComparison.Ordinal));
                 Describe(item.Key);
                 return;
             }
@@ -51,17 +54,20 @@ internal sealed partial class CiRPer
     {
         SampleButton();
         headings.Clear();
+        hasLinks = false;
         var r = CurrentRow;
         if (package == null || r == null)
         {
             detailOwner = null;
             card = null;
+            itemText = null;
             details.Text = "No resource selected.";
             return;
         }
         if (detailOwner != r)
         {
-            opened.Clear();
+            toggled.Clear();
+            itemText = null;
             card = package.PropertiesOf(r);
             detailOwner = r;
         }
@@ -137,7 +143,8 @@ internal sealed partial class CiRPer
         var styles = new List<(int Start, int Length, Color Ink, Font Face, bool Label)>();
         void Put(string value, Color ink, Font face = null, bool label = false)
         {
-            if (value.Length != 0) styles.Add((text.Length, value.Length, ink, face, label));
+            if (value.Length != 0 && (ink != Primary || face != null || label))
+                styles.Add((text.Length, value.Length, ink, face, label));
             text.Append(value);
         }
         void Section(string name)
@@ -161,7 +168,7 @@ internal sealed partial class CiRPer
         bool hasImage = info.Format != "—";
         bool Disclosure(string key, string label, bool nested = false)
         {
-            bool open = opened.Contains(key);
+            bool open = toggled.Contains(key) != key.StartsWith("properties/", StringComparison.Ordinal);
             int start = text.Length;
             if (focus == key) caret = start;
             Put((nested ? "    " : "") + (open ? "▼  " : "▶  ") + Clean(label) + "\n", nested ? ReaderBlue : Primary, bold);
@@ -306,9 +313,10 @@ internal sealed partial class CiRPer
         {
             if (card.Rows.Count == 0) Put("No additional settings were confirmed.\n", Secondary);
             foreach (var group in card.Rows.GroupBy(x => x.Group).OrderBy(g =>
-                g.Key is "Asset description" or "Asset information" or "Connections" or "Mod data" or "Package links"))
+                g.Key is "Asset description" or "Asset references" or "Recorded model statistics" or
+                    "Asset information" or "Connections" or "Mod data" or "Package links"))
             {
-                if (!Disclosure("group:" + group.Key, group.Key, true)) continue;
+                if (!Disclosure("properties/group:" + group.Key, group.Key, true)) continue;
                 string last = null;
                 foreach (var field in group)
                 {
@@ -319,7 +327,76 @@ internal sealed partial class CiRPer
                 }
                 Put("\n", Primary, gap);
             }
+            // One plain-text block per element instead of styling each field through RichEdit.
+            void ShowItem(string itemKind, int start, int size)
+            {
+                itemText ??= new();
+                if (!itemText.TryGetValue(start, out var block))
+                {
+                    var lines = new StringBuilder();
+                    package.DescribeItem(itemKind, start, size, (label, value) =>
+                        lines.Append(label).Append('\t').Append(Clean(value)).Append('\n'));
+                    itemText[start] = block = lines.ToString();
+                }
+                text.Append(block);
+            }
+            package.DescribeItems(card, label => Disclosure("properties/items:" + label, label, true), ShowItem);
         }
+        string State(Resource item) => plan?.Saved.ContainsKey(item) == true ? "Yes" :
+            selected.Contains(item) ? "Input only" : excluded.Contains(item) ? "Excluded" : "No";
+        int[] tabs = null;
+        var relationships = package.RelationshipDetails(r, true).ToArray();
+        tableStart = text.Length;
+        hasLinks = relationships.Length > 0;
+        if (hasLinks)
+        {
+            Section("Resource relationships");
+            if (r.Type == 4) Put("Selecting a mesh includes confirmed materials and DDS across all uses.\n", Secondary);
+            using var surface = details.CreateGraphics();
+            // All groups use the same tab stops, including incomplete texture rows.
+            void Row(string property, string id, string image, string resolution, string state, Color ink)
+            {
+                tabs ??= new int[4];
+                void Measure(int index, string cell)
+                {
+                    int width = TextRenderer.MeasureText(surface, cell, grid.Font, Size.Empty,
+                        TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+                    tabs[index] = Math.Max(tabs[index], width + 12 * details.DeviceDpi / 96);
+                }
+                Measure(0, property);
+                Measure(1, id);
+                Measure(2, image);
+                Measure(3, resolution);
+                Put($"{property}\t{id}\t{image}\t{resolution}\t{state}\n", ink);
+            }
+            bool columns = false;
+            foreach (var (linkHeading, link) in package.LinkedTextures(r))
+            {
+                if (linkHeading != null)
+                {
+                    string caption = excluded.Contains(link.Material) ? linkHeading + " · Excluded" : linkHeading;
+                    foreach (string part in caption.Split('\n')) Put(Clean(part) + "\n", Primary, bold);
+                    columns = false;
+                    continue;
+                }
+                if (!columns)
+                {
+                    text.Append('\n');
+                    Row("Texture2D", "ID", "Image", "Resolution", "ZIP", Accent);
+                    columns = true;
+                }
+                var img = link.Texture == null ? null : package.TextureImage(link.Texture);
+                var spec = package.ImageInfo(img);
+                string property = Clean(link.Property), number = link.Texture?.Index?.ToString() ?? "—";
+                string format = link.Missing ?? (img == null ? "No separate image" :
+                    spec.Format == "—" ? img.Kind : spec.Format);
+                string zipState = img == null ? "—" : State(img);
+                Row(property, number, Clean(format), spec.Resolution, zipState, Primary);
+            }
+            foreach (string note in relationships)
+                Put(Clean(note) + "\n", Secondary);
+        }
+        tableEnd = text.Length;
         if (!Disclosure("technical", "Technical details"))
         {
             Render();
@@ -413,54 +490,10 @@ internal sealed partial class CiRPer
             "Original bytes (.bin)";
         if (r.Layer == "record" && r.Type is 2 or 4 && !r.NeedsReview)
             output += r.Type == 4 ? " + optional OBJ if supported" : " + optional material info (JSON) if supported";
-        string State(Resource item) => plan?.Saved.ContainsKey(item) == true ? "Yes" :
-            selected.Contains(item) ? "Input only" : excluded.Contains(item) ? "Excluded" : "No";
         Line("Available", r.Protected ? "Excluded · protected range" : r.CanExport ? output : "No valid byte range");
         if (r.CanExport) Line("Original in ZIP", State(r));
 
-        var relationships = package.RelationshipDetails(r, true).ToArray();
-        tableStart = text.Length;
-        if (relationships.Length > 0)
-        {
-            Section("Resource relationships");
-            if (r.Type == 4) Put("Selecting a mesh includes confirmed materials and DDS across all uses.\n", Secondary);
-            bool columns = false, firstProperty = false;
-            foreach (var (linkHeading, link) in package.LinkedTextures(r))
-            {
-                if (linkHeading != null)
-                {
-                    string caption = excluded.Contains(link.Material) ? linkHeading + " · Excluded" : linkHeading;
-                    foreach (string part in caption.Split('\n')) Put(Clean(part) + "\n", Primary, bold);
-                    columns = false;
-                    firstProperty = true;
-                    continue;
-                }
-                if (firstProperty) text.Append('\n');
-                firstProperty = false;
-                var img = link.Texture == null ? null : package.TextureImage(link.Texture);
-                var spec = package.ImageInfo(img);
-                string property = Clean(link.Property), number = link.Texture?.Index?.ToString() ?? "—";
-                string format = link.Missing ?? (img == null ? "No separate image" :
-                    spec.Format == "—" ? Clean(img.Kind) : spec.Format);
-                string zipState = img == null ? "—" : State(img);
-                bool Fits(string value, int width) => TextRenderer.MeasureText(value, grid.Font, Size.Empty,
-                    TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width + 3 < width * details.DeviceDpi / 96;
-                if (compactLinks || img == null || !Fits(property, 95) || !Fits(number, 33) ||
-                    !Fits(format, 82) || !Fits(spec.Resolution, 106))
-                {
-                    Put($"Texture2D\t{property}\nID\t{number}\nImage\t{format}\nResolution\t{spec.Resolution}\nZIP\t{zipState}\n", Primary);
-                    columns = false;
-                    continue;
-                }
-                if (!columns) Put("Texture2D\tID\tImage\tResolution\tZIP\n", Accent);
-                columns = true;
-                Put($"{property}\t{number}\t{format}\t{spec.Resolution}\t{zipState}\n", Primary);
-            }
-            foreach (string note in relationships)
-                Put(Clean(note) + "\n", Secondary);
-        }
-        tableEnd = text.Length;
-        bool fold = relationships.Length > 0 || hasImage;
+        bool fold = hasLinks || hasImage;
         bool fields = record != null && (r == record
             ? r.Info.ContainsKey("fields") || r.Value("root") == "UnityEngine.GameObject"
             : r.Layer == "object" && (r.Info.ContainsKey("fields") || r.Kind == "UNRESOLVED"));
@@ -540,7 +573,8 @@ internal sealed partial class CiRPer
         if (fields)
         {
             Section("Stored fields");
-            package.DescribeFields(r, (label, value) => Line(label, value));
+            package.DescribeFields(r, (label, value) => Line(label, value),
+                (index, count) => Disclosure("mods:" + index, $"Recorded mods ({count})", true));
         }
         if (card.AI != null && card.AI != r)
         {
@@ -588,6 +622,7 @@ internal sealed partial class CiRPer
         void Render()
         {
             // Insert plain text once. Only the application supplies the formatting.
+            details.WordWrap = tabs == null;
             details.Text = text.ToString();
             details.SelectAll();
             details.SelectionFont = grid.Font;
@@ -597,10 +632,11 @@ internal sealed partial class CiRPer
             int edge = details.ClientSize.Width - TextRenderer.MeasureText("DETAILS", grid.Font).Width - 8;
             details.Select(0, headerEnd);
             details.SelectionTabs = new[] { Math.Max(1, edge) };
-            if (!compactLinks && tableEnd > tableStart)
+            if (tabs != null)
             {
                 details.Select(tableStart, tableEnd - tableStart);
-                details.SelectionTabs = new[] { 95, 128, 210, 316 }.Select(x => x * details.DeviceDpi / 96).ToArray();
+                for (int i = 1; i < tabs.Length; i++) tabs[i] += tabs[i - 1];
+                details.SelectionTabs = tabs;
             }
             foreach (var style in styles)
             {

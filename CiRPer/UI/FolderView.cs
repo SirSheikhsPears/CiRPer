@@ -66,10 +66,12 @@ internal sealed class FolderView
         files.CellPainting += (_, e) =>
         {
             if (e.RowIndex < 0 || e.ColumnIndex != 0 || files.Rows[e.RowIndex].Tag is not Item item || item.Priority == "—") return;
+            int width = (int)Math.Ceiling(e.Graphics.DpiY / 4);
+            if (e.CellStyle.Padding.Left < width) e.CellStyle.Padding = new Padding(width, 0, 0, 0);
             e.Paint(e.ClipBounds, e.PaintParts);
             var area = e.CellBounds;
-            area.Width = files.Columns[0].DefaultCellStyle.Padding.Left;
-            DrawIssue(e.Graphics, area, files.Font, item.Risk != null);
+            area.Width = e.CellStyle.Padding.Left;
+            DrawIssue(e.Graphics, area, files.Font, item.Priority != "Needs review");
             e.Handled = true;
         };
         references.Dock = DockStyle.Bottom;
@@ -135,14 +137,16 @@ internal sealed class FolderView
         }
         inspectFile.Click += (_, _) => Open();
         snapshot.Disposed += (_, _) => { thumbnailRequest = null; snapshot.Image?.Dispose(); };
-        void Fit()
-        {
-            files.Columns[0].DefaultCellStyle.Padding = new Padding(24 * files.DeviceDpi / 96, 0, 0, 0);
-            targets.ItemHeight = Math.Max(targets.Font.Height, 22 * targets.DeviceDpi / 96);
-            files.AutoResizeColumns(DataGridViewAutoSizeColumnsMode.AllCells);
-        }
         files.DpiChangedAfterParent += (_, _) => Fit();
         files.HandleCreated += (_, _) => Fit();
+    }
+
+    private void Fit()
+    {
+        files.Columns[0].MinimumWidth = 72 * files.DeviceDpi / 96;
+        files.Columns[0].DefaultCellStyle.Padding = new Padding(24 * files.DeviceDpi / 96, 0, 0, 0);
+        targets.ItemHeight = Math.Max(targets.Font.Height, 22 * targets.DeviceDpi / 96);
+        files.AutoResizeColumns(DataGridViewAutoSizeColumnsMode.AllCells);
     }
 
     internal bool Enabled { set => left.Enabled = right.Enabled = finding.Enabled = value; }
@@ -183,29 +187,35 @@ internal sealed class FolderView
             trail.Clear();
             return;
         }
-        int high = 0, review = 0;
+        int high = 0, suspicious = 0, review = 0;
         foreach (var item in source.Files.OrderBy(i => i.IsCrp ? (i.Kind == "Building" ? 0 : i.Kind == "Road" ? 1 : 2) : 3)
             .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase))
         {
-            bool alarm = item.Risk != null;
-            if (alarm) high++;
-            if (item.Priority != "—") review++;
+            string priority = item.Priority;
+            if (priority == "High risk") high++;
+            else if (priority == "Suspicious") suspicious++;
+            else if (priority == "Needs review") review++;
             string relationship = item.Skipped ? "Analysis incomplete" :
                 item.Ambiguous ? "Ambiguous" : item.Targets.Count > 1 ? item.Targets.Count + " CRP targets" :
                 item.Targets.Count == 1 ? (item.Targets.First().Value ? "" : "Possible · ") + item.Targets.First().Key.Name :
+                priority == "Suspicious" ? "No role established" : item.CodeRole == true ? "Declared code link" :
+                item.CodeRole == false ? "Embedded code link" :
                 item.External != null ? "External reference" : item.Issue != null ? "Analysis incomplete" :
+                item.SoundPath ? "Sound declaration" :
                 item.HasCode ? "See evidence" : item.IsCrp && item.Notes.Count > 1 ? "See evidence" : "—";
             var row = files.Rows[files.Rows.Add(Clean(item.Name), item.Kind, Clean(relationship),
-                item.Sha256 == null ? "—" : $"{item.Size:N0} B", item.Priority)];
+                item.Sha256 == null ? "—" : $"{item.Size:N0} B", priority)];
             row.Tag = item;
-            if (item.Priority != "—")
-                row.DefaultCellStyle.ForeColor = row.DefaultCellStyle.SelectionForeColor = alarm ? Warning : Attention;
+            if (priority != "—")
+                row.DefaultCellStyle.ForeColor = row.DefaultCellStyle.SelectionForeColor = priority == "Needs review" ? Attention : Warning;
         }
         files.CurrentCell = null;
-        files.AutoResizeColumns(DataGridViewAutoSizeColumnsMode.AllCells);
+        Fit();
+        trail.ForeColor = high + suspicious > 0 ? Warning : review > 0 ? Attention : Primary;
         trail.Text = Clean(source.Title) + (source.FolderId == null ? "" : "   ›   " + source.FolderId) +
             $"\n{source.Files.Count} entries    ·    {source.Files.Count(i => i.IsCrp)} CRP    ·    " +
-            $"{source.Files.Sum(i => i.Sha256 == null ? 0L : i.Size):N0} B read    ·    " + ReviewCount(review, high) +
+            $"{source.Files.Sum(i => i.Sha256 == null ? 0L : i.Size):N0} B read\n" +
+            $"Needs review {review}    ·    Suspicious {suspicious}    ·    High risk {high}" +
             (source.Incomplete ? "\nAnalysis incomplete · some entries or relationships could not be checked." : "");
         string external = string.Join("\n", source.Files.Where(i => i.External != null)
             .Select(i => Clean(i.Name + "   →   " + i.External)));
@@ -251,6 +261,11 @@ internal sealed class FolderView
         else
         {
             if (item.Risk != null) Put("High risk · " + Clean(item.Risk), Warning);
+            if (item.Priority == "Suspicious")
+                Put("Suspicious · No role in the game, a mod or an asset was established from the inspected data.", Warning);
+            if (item.CodeRole == false) Put("The code link applies to an embedded image. It does not explain the whole file.", Attention);
+            if (item.Possible) Put("A CRP relationship is tentative or its target is unavailable.", Attention);
+            if (item.SoundPath && item.Targets.Count == 0) Put("Sound path matched without a confirmed vehicle.", Attention);
             if (item.IsCrp && item.PreviewSize == 0) Put("No verified preview available.", Secondary);
             if (item.Skipped) Put("Entry or analysis skipped in part.", Attention);
             if (item.Issue != null) Put("Analysis incomplete · " + Clean(item.Issue), Attention);

@@ -173,6 +173,7 @@ internal sealed partial class Workshop
                     file.Review("Audio not confirmed: " + path);
                     continue;
                 }
+                file.SoundPath = clip.SoundPath = true;
                 sounds[key] = (file, clip);
             }
         }

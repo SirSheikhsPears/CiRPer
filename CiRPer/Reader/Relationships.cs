@@ -144,7 +144,7 @@ internal sealed partial class Package
     }
 
     private void PlanMaps(ZipPlan plan, Dictionary<Resource, Resource> roots, HashSet<Resource> loose,
-        ZipPlan previous, int choice, HashSet<string> uncheckedFiles)
+        ZipPlan previous, HashSet<string> uncheckedFiles)
     {
         var details = roots == null ? null : new HashSet<Resource>(roots.Values);
         var uses = new List<(int Rank, Resource Material, Resource Mesh, string Role, string Stem,
@@ -197,15 +197,12 @@ internal sealed partial class Package
                     .SelectMany(g => g.Any(b => b.Use != null) ? g.Where(b => b.Use != null) : g)
                     .Select(b => (Image: image, b.Material, b.Property, b.Mesh, b.Model.Role, b.Model.Slot))
                     .Distinct().ToArray();
-                if (options.Length == 1) choice = 0;
-                else
+                int choice = 0;
+                if (options.Length != 1)
                 {
                     var prior = previous?.Choices;
                     plan.Choices = prior != null && prior.SequenceEqual(options) ? prior : options;
-                    if (previous?.PausedChoice is DdsChoice saved)
-                        choice = Array.IndexOf(options, saved);
-                    else if (plan.Choices != prior)
-                        choice = prior != null && choice >= 0 && choice < prior.Length ? Array.IndexOf(options, prior[choice]) : -1;
+                    choice = plan.PausedChoice is DdsChoice saved ? Array.IndexOf(options, saved) : -1;
                     plan.Choice = choice;
                 }
                 if (choice >= 0 && choice < options.Length)
@@ -431,11 +428,13 @@ internal sealed partial class Package
         var record = RelationshipRecord(row);
         if (record == null) yield break;
         relationships.TryGetValue(record, out var links);
-        bool empty = record.Type == 2 && !relationshipLimited && Valid(record, 2) && CompleteReferences(record) &&
-            (links == null ? Version >= 3 && !References(record, "texture").Any() :
-                links.TakeWhile(b => b.Use == null).All(b => b.Missing is "Explicit null" or "Not assigned"));
-        if (empty) yield return ($"Material #{record.Index} · No texture assigned", default);
-        if (links == null) yield break;
+        bool NoTextures(Resource material) => Version >= 3 && !relationshipLimited && Valid(material, 2) &&
+            CompleteReferences(material) && !References(material, "texture").Any();
+        if (links == null)
+        {
+            if (NoTextures(record)) yield return ($"Material #{record.Index} · No texture assigned", default);
+            yield break;
+        }
         var uses = links.Where(b => b.Use != null).GroupBy(b => (b.Model, b.Mesh, b.Material));
         var used = new HashSet<Resource>();
         foreach (var use in uses)
@@ -447,13 +446,12 @@ internal sealed partial class Package
                 (mesh == null ? "Mesh unavailable" : $"Mesh #{mesh.Index} {ObjectName(mesh)}") +
                 $" · Slot {model.Slot?.ToString() ?? "—"} · " +
                 (material == null ? use.First().Missing : $"Material #{material.Index} {DisplayName(material)}");
+            if (NoTextures(material)) title += " · No texture assigned";
             yield return (title, use.First());
-            if (empty) continue;
             var properties = record.Type == 2 ? links.TakeWhile(b => b.Use == null) : use;
             foreach (var b in properties.Where(b => b.Property != null))
                 yield return (null, b);
         }
-        if (empty) yield break;
         foreach (var group in links.Where(b => b.Use == null && !used.Contains(b.Material)).GroupBy(b => b.Material))
         {
             yield return ($"Material #{group.Key.Index} {DisplayName(group.Key)}", group.First());
@@ -475,8 +473,8 @@ internal sealed partial class Package
         }
         if (Version < 3) { relationshipPartial = true; return; }
         // Integrity accepts either MD5 casing. Reject ambiguous hashes, still require exact reference text.
-        var sums = Records.ToLookup(r => r.Value("stored"), StringComparer.OrdinalIgnoreCase);
-        var names = Records.ToLookup(r => r.Name, StringComparer.Ordinal);
+        var sums = recordsBySum;
+        var names = recordsByName;
         bool Unique(Resource r) => !sums[r.Value("stored")].Skip(1).Any() && !names[r.Name].Skip(1).Any();
         Resource Resolve(string checksum, int type)
         {

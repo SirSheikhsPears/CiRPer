@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
 using Fields = System.Collections.Generic.Dictionary<string, (string Wire, object Raw)>;
+using ItemSpans = System.Collections.Generic.List<(string Kind, int Index, int Parent, int Start, int Size)>;
 
 namespace CrpInspector;
 
@@ -15,15 +16,16 @@ internal sealed partial class Package
         internal Resource Model, Data, Info, AI;
         internal readonly List<(string Group, string Label, string Value, string Source)> Rows = new();
         internal readonly List<(string Label, string Value)> Summary = new();
+        internal readonly List<(string Label, ItemSpans Items)> Collections = new();
         internal readonly List<string> Notices = new();
     }
 
-    internal static string Caption(string name)
+    internal static string Caption(string name, bool reference = false)
     {
         if (string.IsNullOrWhiteSpace(name)) return null;
         string s = Regex.Replace(name.Trim(), @"^\d{6,}\.|_Data$| - [a-fA-F0-9]{32}$", "");
         if (s.Length == 0 || s.StartsWith("m_", StringComparison.Ordinal) || s.StartsWith("Byte[] #", StringComparison.Ordinal) ||
-            Regex.IsMatch(s, @"(?:^|\s)(?:\d{7,}|[0-9a-fA-F]{32,}|[0-9a-fA-F-]{36}|System\..*|UnityEngine\..*|m_\w+|#\d+)(?:\s|$)")) return null;
+            Regex.IsMatch(reference ? s.Replace(" #", " ") : s, @"(?:^|\s)(?:\d{7,}|[0-9a-fA-F]{32,}|[0-9a-fA-F-]{36}|System\..*|UnityEngine\..*|m_\w+|#\d+)(?:\s|$)")) return null;
         return s;
     }
 
@@ -70,12 +72,42 @@ internal sealed partial class Package
         };
     }
 
-    // One bounded replay per selected source. Only completed named fields at the requested offsets count.
+    private static string Real(Reader value)
+    {
+        float f = value.F32();
+        return float.IsNaN(f) || float.IsInfinity(f) ? null : f.ToString("R", CultureInfo.InvariantCulture);
+    }
+
+    private static string Position(Reader value)
+    {
+        string x = Real(value), y = Real(value), z = Real(value);
+        return x != null && y != null && z != null ? $"X {x}, Y {y}, Z {z}" : null;
+    }
+
+    private const int ItemLimit = 100000;
+
+    // Retain offsets only for completed fields of the selection. Decode values on expansion.
     private void ReadCard(Resource record, Resource first, Fields fields, Resource second = null, Fields other = null)
     {
         if (record == null || !record.CanExport || record.Error != null || first == null && second == null) return;
+        ItemSpans items = null;
+        void Item(int offset, string kind, int index, int parent, int start, int size)
+        {
+            if (record.Offset + offset != first?.Offset && record.Offset + offset != second?.Offset) return;
+            if (kind is not ("NetInfo+Lane[]" or "Lane prop" or "NetInfo+Segment[]" or "NetInfo+Node[]" or
+                "ParadeGroupInfo+Vehicle" or "ParadeGroupInfo+Performer[]" or "ParadeGroupInfo+Prop[]" or
+                "CitizenInfo[]" or "RaceEventAI+TierInfo[]" or "CitizenColors+ColorSet[]" or "Color")) return;
+            items ??= new();
+            var span = (kind, index, parent, record.Offset + start, size);
+            if (items.Count <= ItemLimit) items.Add(span);
+            // Keep the parent of the last retained child when the limit splits a group.
+            if (parent < 0 && items.Count > ItemLimit && items[ItemLimit - 1].Parent == index)
+                items[ItemLimit - 1] = span;
+        }
         void Capture(int offset, string owner, int index, string key, string type, int start, int size, string literal)
         {
+            var entries = items;
+            items = null;
             if (key == null) return;
             var target = record.Offset + offset == first?.Offset ? fields :
                 record.Offset + offset == second?.Offset ? other : null;
@@ -85,33 +117,28 @@ internal sealed partial class Package
             if (literal == null)
             {
                 var value = new Reader(data, record.Offset + start, size);
-                string Real()
-                {
-                    float f = value.F32();
-                    return float.IsNaN(f) || float.IsInfinity(f) ? null : f.ToString("R", CultureInfo.InvariantCulture);
-                }
-                if (type == "System.Single") raw = Real();
-                else if (type == "UnityEngine.Vector3")
-                {
-                    string x = Real(), y = Real(), z = Real();
-                    if (x != null && y != null && z != null) raw = $"X {x}, Y {y}, Z {z}";
-                }
+                if (type == "System.Single") raw = Real(value);
+                else if (type == "UnityEngine.Vector3") raw = Position(value);
+                else if (type == "ParadeGroupInfo+Vehicle") raw = "Recorded";
                 else if (type == "System.String[]")
                 {
                     int count = value.I32();
                     var names = new List<string>();
                     for (int i = 0; i < Math.Min(count, 16); i++)
                         if (Caption(value.Str(4096)) is string name) names.Add(Reader.Clip(name, 100));
-                    raw = names.Count == 0 ? null : string.Join(", ", names) + (count > 16 ? " …" : "");
+                    raw = count == 0 && (key == "steamTags" || key.StartsWith("m_", StringComparison.Ordinal)) ? "None" :
+                        names.Count == 0 ? null : string.Join(", ", names) + (count > 16 ? " …" : "");
                 }
                 else if (type is "System.Boolean" or "System.Byte") raw = (int)value.U8();
                 else if (size == 4 || type.EndsWith("[]", StringComparison.Ordinal) || type == "UnityEngine.Texture2D")
                     raw = value.I32();
             }
+            if (entries != null && key is ("m_lanes" or "m_nodes" or "m_segments" or "m_vehicle" or
+                "m_performers" or "m_variations" or "m_colorSets" or "m_tiers")) raw = (raw, entries);
             target[key] = (type, raw);
         }
         Native.Inspect(new Reader(data, record.Offset, record.Size), Version, (_, _, _, _, _) => { },
-            out _, out _, Capture);
+            out _, out _, Capture, Item);
     }
 
     private static object Get(Fields source, string key, string wire) =>
@@ -193,6 +220,8 @@ internal sealed partial class Package
 
     private static string KindOf(string owner) => owner switch
     {
+        "BuildingInfoBase" => "Building model", "VehicleInfoBase" => "Vehicle model",
+        "ViewpointMarkerConfig" => "Viewpoint Marker", "CitizenColors" => "Citizen colors",
         "BuildingInfo" => "Building", "BuildingInfoSub" => "Building sub-mesh",
         "NetInfo" => "Network", "VehicleInfo" => "Vehicle", "VehicleInfoSub" => "Vehicle sub-mesh",
         "PropInfo" => "Prop", "TreeInfo" => "Tree", "CitizenInfo" => "Citizen",
@@ -213,7 +242,9 @@ internal sealed partial class Package
         var card = new AssetCard();
         if (row.Index is not int id) return card;
         Resource record = Records[id];
-        bool component = row.Kind == "COMPONENT", directAI = component && row.Name.EndsWith("AI", StringComparison.Ordinal);
+        bool interrupted = row.Kind == "UNRESOLVED" && row.Layer == "object" && record.Info.ContainsKey("fieldStart");
+        bool component = row.Kind == "COMPONENT" || interrupted;
+        bool directAI = component && row.Name.EndsWith("AI", StringComparison.Ordinal);
         string root = record.Value("root");
         if (root == "AssetDataWrapper+UserAssetData")
         {
@@ -228,7 +259,8 @@ internal sealed partial class Package
         if (row != record && !component || component && !directAI && KindOf(row.Name) == null) return card;
         bool description = record.Type == 103 && root == "CustomAssetMetaData";
         bool generated = root != null && root.EndsWith("InfoGen", StringComparison.Ordinal) && KindOf(root) != null;
-        if (!description && !generated && root != "UnityEngine.GameObject") return card;
+        bool colors = record.Type == 1 && root == "CitizenColors";
+        if (!description && !generated && !colors && root != "UnityEngine.GameObject") return card;
 
         var meta = new Fields();
         var info = new Fields();
@@ -245,27 +277,46 @@ internal sealed partial class Package
         }
         card.Title ??= Caption(record.Value("name")) ?? Caption(record.Name);
         string expected = InfoType(card.Kind);
-        Resource model = description ? (expected == null ? null : record.Prefab) : record;
+        Resource model = description ? (expected != null || card.Kind == "Unknown" ? record.Prefab : null) : record;
+        Resource marker = null;
         if (model != null && model.CanExport && model.Error == null)
         {
             var parts = Rows.Where(x => x.Index == model.Index && x.Kind == "COMPONENT").ToArray();
-            var bodies = parts.Where(x => KindOf(x.Name) != null).Take(2).ToArray();
-            if (generated) card.Info = model;
+            var bodies = parts.Where(x => x.Name != "ViewpointMarkerConfig" && KindOf(x.Name) != null).ToArray();
+            if (bodies.Length > 1)
+                bodies = bodies.Where(x => x.Name is not ("BuildingInfoBase" or "VehicleInfoBase")).ToArray();
+            if (bodies.Length == 1 && card.Kind == "PropVariation" && bodies[0].Name == "TreeInfo")
+            {
+                card.Kind = "Tree variation";
+                expected = "TreeInfo";
+            }
+            if (card.Kind == "Unknown" && bodies.Length == 1 && bodies[0].Name is ("EventInfo" or "TransportInfo" or
+                "ParadePropInfo" or "InvestmentInfo" or "DisasterInfo" or "RadioContentInfo" or "RadioChannelInfo"))
+            {
+                expected = bodies[0].Name;
+                card.Kind = KindOf(expected);
+            }
+            if (generated || colors) card.Info = model;
             else if (component && !directAI) card.Info = row;
-            else if (bodies.Length == 1 && (expected == null || bodies[0].Name == expected)) card.Info = bodies[0];
+            else if (bodies.Length == 1 && (!description || bodies[0].Name == expected)) card.Info = bodies[0];
             var brains = parts.Where(x => x.Name.EndsWith("AI", StringComparison.Ordinal)).Take(2).ToArray();
             if (directAI)
             {
                 card.AI = row;
                 if (brains.Length > 1) card.Info = null;
             }
-            else if (brains.Length == 1 && bodies.Length == 1 && bodies[0] == card.Info && model.Warning == null)
-                card.AI = brains[0];
+            else if (bodies.Length == 1 && bodies[0] == card.Info && model.Warning == null &&
+                card.Info.Name is not ("BuildingInfoBase" or "VehicleInfoBase" or "BuildingInfoSub" or "VehicleInfoSub"))
+            {
+                if (brains.Length == 1) card.AI = brains[0];
+                var markers = parts.Where(x => x.Name == "ViewpointMarkerConfig").Take(2).ToArray();
+                if (markers.Length == 1) marker = markers[0];
+            }
 
             if (card.Info != null || card.AI != null) card.Model = model;
             ReadCard(model, card.Info, info, card.AI, ai);
         }
-        string owner = generated ? root : card.Info?.Name;
+        string owner = generated || colors ? root : card.Info?.Name;
         bool external = card.AI?.Value("aiAssembly") != null;
         string aiType = card.AI?.Name;
         string family = external ? null : Lineage(aiType).LastOrDefault();
@@ -277,12 +328,13 @@ internal sealed partial class Package
         };
         bool Is(string type) => !external && Lineage(aiType).Contains(type);
         bool mismatch = card.AI != null && (required == null || !external && family != required);
-        if (description && (card.Kind == "RaceEvent" && !Is("RaceEventAI") ||
+        if (description && (card.Kind == "RaceEvent" && !Is("RaceEventAI") || card.Kind == "Event" && Is("RaceEventAI") ||
             card.Kind is "Sponsor" or "RaceTeam" && Get(info, "m_sponsor", "System.Boolean") is int sponsor &&
             (sponsor != 0) != (card.Kind == "Sponsor")))
         {
             card.Model = card.Info = card.AI = null;
             owner = null;
+            marker = null;
             info.Clear();
             ai.Clear();
         }
@@ -302,6 +354,7 @@ internal sealed partial class Package
             card.Notices.Add("The linked asset could not be confirmed. Showing the description only.");
         else if (required != null && card.AI == null && !mismatch && card.Info != null && owner != "EventInfo")
             card.Notices.Add("No single matching behaviour was confirmed.");
+        if (interrupted) card.Notices.Add("Reading stopped. Only completed fields are shown.");
         if (description && expected == null) card.Notices.Add("The asset type could not be confirmed.");
 
         string role = card.AI == null ? null : external ? "Custom behaviour" :
@@ -374,17 +427,30 @@ internal sealed partial class Package
             if (card.AI != null)
                 AddSettings(card, ai, external ? required + " fields" : aiType, road, true, external);
         }
-        if (owner != "TreeInfo") Add(asset, "Class", Own("m_class", "ItemClass"));
+        if (marker != null && !intersection && owner is ("BuildingInfo" or "VehicleInfo" or "TreeInfo" or
+            "PropInfo" or "CitizenInfo" or "RaceTeamInfo" or "ParadeGroupInfo" or "EventInfo"))
+        {
+            var view = new Fields();
+            ReadCard(model, marker, view);
+            AddSettings(card, view, marker.Name, false, false);
+        }
+        if (building || road || vehicle || owner is "CitizenInfo" or "PropInfo" or "TransportInfo")
+            Add(asset, "Class", Own("m_class", "ItemClass"));
         Add(asset, "AI", role);
         if (external && card.AI != null)
         {
             Add(links, "AI library", Caption(card.AI.Value("aiAssembly")));
             Add(links, "Library version", card.AI.Value("aiVersion"));
         }
-        Add(asset, "Game category", Words(Own("m_UICategory", "System.String")));
-        string editor = Own("m_UIEditorCategory", "System.String");
-        Add(asset, "Editor category", editor == "SameAsGame" ? "Same as game" : Words(editor));
-        Add(asset, "Placement style", Own("m_placementStyle", "ItemClass+Placement"));
+        bool prefab = owner != null && !generated && !colors && owner != "ViewpointMarkerConfig";
+        if (prefab)
+        {
+            Add(asset, "Game category", Words(Own("m_UICategory", "System.String")));
+            string editor = Own("m_UIEditorCategory", "System.String");
+            Add(asset, "Editor category", editor == "SameAsGame" ? "Same as game" : Words(editor));
+        }
+        if (building || road || vehicle || owner is "CitizenInfo" or "PropInfo" or "TreeInfo" or "TransportInfo" or "DisasterInfo")
+            Add(asset, "Placement style", Own("m_placementStyle", "ItemClass+Placement"));
         if (building)
         {
             Add(asset, "Placement", Own("m_placementMode", "BuildingInfo+PlacementMode"));
@@ -403,8 +469,31 @@ internal sealed partial class Package
         }
         if (owner == "CitizenInfo") Add(asset, "Subculture", Own("m_subCulture", "Citizen+SubCulture"));
         if (owner == "EventInfo") Add(asset, "Event", Own("m_type", "EventManager+EventType"));
-        if (owner == "RadioContentInfo") Add(asset, "Content", Own("m_contentType", "RadioContentInfo+ContentType"));
-        if (owner == "TransportInfo") Add(asset, "Transport", Own("m_transportType", "TransportInfo+TransportType"));
+        if (owner == "RadioContentInfo")
+        {
+            Add(asset, "Content", Own("m_contentType", "RadioContentInfo+ContentType"));
+            Add(asset, "Display name", Own("m_displayName", "System.String"));
+            Add(asset, "Length in seconds", Own("m_lengthSeconds", "System.Int32"));
+            Add(asset, "Volume", Own("m_volume", "System.Single"));
+        }
+        if (owner == "InvestmentInfo") Add(asset, "Investment", Own("m_name", "System.String"));
+        if (owner == "DisasterInfo")
+        {
+            Add(asset, "Random probability", Own("m_randomProbability", "System.Int32"));
+            Add(asset, "Cooldown in frames", Own("m_cooldownFrames", "System.Int32"));
+        }
+        if (owner is "RadioChannelInfo" or "ParadePropInfo")
+        {
+            bool radio = owner == "RadioChannelInfo";
+            if (!radio) Add(asset, "Instrument index", Own("m_instrumentIndex", "System.Int32"));
+            string count = radio ? Own("m_stateChain", "RadioChannelInfo+State[]") : Own("m_props", "ParadePropInfo+Prop[]");
+            if (count != null) Add(asset, radio ? "Channel states" : "Props", count == "0" ? count : count + " · count only");
+        }
+        if (owner == "TransportInfo")
+        {
+            Add(asset, "Transport", Own("m_transportType", "TransportInfo+TransportType"));
+            Add(asset, "Ticket price", Own("m_ticketPrice", "System.Int32"));
+        }
         if (vehicle)
         {
             Add(asset, "Vehicle type", Own("m_vehicleType", "VehicleInfo+VehicleType"));
@@ -415,28 +504,73 @@ internal sealed partial class Package
             Add(asset, "Doors", Own("m_doors", "VehicleInfo+VehicleDoor[]"));
         }
         if (vehicle || owner == "PropInfo") Add(asset, "Effects", Own("m_effects", owner + "+Effect[]"));
-        if (owner is "BuildingInfo" or "BuildingInfoSub" or "VehicleInfo" or "VehicleInfoSub")
-            Add(asset, "Sub-meshes", Own("m_subMeshes", owner.Replace("InfoSub", "Info") + "+MeshInfo[]"));
-        if (generated)
+        if (building || vehicle || owner == "BuildingInfoSub")
+            Add(asset, "Sub-meshes", Own("m_subMeshes", vehicle ? "VehicleInfo+MeshInfo[]" : "BuildingInfo+MeshInfo[]"));
+        bool structure = building || owner is "BuildingInfoBase" or "BuildingInfoSub";
+        if (structure)
         {
-            Add(asset, "Size", Own("m_size", "UnityEngine.Vector3"));
-            Add(asset, "Centre", Own("m_center", "UnityEngine.Vector3"));
-            Add(asset, "Wheelbase", Own("m_wheelBase", "System.Single"));
-            Add(asset, "Wheel gauge", Own("m_wheelGauge", "System.Single"));
-            Add(asset, "Tyres", Own("m_tyres", "UnityEngine.Vector4[]"));
+            Add(asset, "Disable snow", Own("m_disableSnow", "System.Boolean"));
+            Add(asset, "Different LOD shader expected", Own("m_lodHasDifferentShader", "System.Boolean"));
+        }
+        Fields dimensions = generated ? info : null;
+        if (structure || vehicle || owner is "VehicleInfoBase" or "VehicleInfoSub")
+        {
+            string gen = structure ? "BuildingInfoGen" : "VehicleInfoGen";
+            if (Get(info, "m_generatedInfo", gen) is string sum)
+            {
+                var target = LinkedObject(card.Info, gen, sum);
+                Add(asset, "Generated model data", LinkStatus(sum, target));
+                if (target != null) ReadCard(target, target, dimensions = new Fields());
+            }
+            if (Get(info, "m_lodObject", "UnityEngine.GameObject") is string lod)
+                Add(asset, "LOD model", LinkStatus(lod, LinkedObject(card.Info, "UnityEngine.GameObject", lod)));
+        }
+        if (dimensions != null)
+        {
+            const string group = "Model dimensions";
+            Add(group, "Size", Value(dimensions, "m_size", "UnityEngine.Vector3"));
+            if (owner is "PropInfoGen" or "TreeInfoGen")
+                Add(group, "Centre", Value(dimensions, "m_center", "UnityEngine.Vector3"));
+            if (generated ? owner == "VehicleInfoGen" : !structure)
+            {
+                Add(group, "Wheelbase", Value(dimensions, "m_wheelBase", "System.Single"));
+                Add(group, "Wheel gauge", Value(dimensions, "m_wheelGauge", "System.Single"));
+                Add(group, "Tyres", Value(dimensions, "m_tyres", "UnityEngine.Vector4[]"));
+            }
         }
         if (description)
         {
-            Add(desc, "Template", Described("templateName", "System.String"));
+            if (Get(meta, "type", "CustomAssetMetaData+Type") is int && record.Info.TryGetValue("assetType", out var savedType))
+                Add(desc, "Asset type", savedType is string savedName && CompleteReferences(record) ? Words(savedName) : "Unconfirmed type");
+            if (Get(meta, "timeStamp", "System.DateTime") is string savedAt)
+                Add(desc, "Saved", DateTimeOffset.TryParseExact(savedAt, "yyyy-MM-dd'T'HH:mm:ss.fffffffzzz",
+                    CultureInfo.InvariantCulture, DateTimeStyles.None, out var stamp)
+                    ? stamp.ToString("dd MMM yyyy, HH:mm:ss zzz", CultureInfo.InvariantCulture) : "Unrecognized date");
+            if (Get(meta, "templateName", "System.String") is string template)
+                Add(desc, "Template", template.Length == 0 ? "Empty" : Caption(template) ?? "See stored name");
             Add(desc, "Service", Described("service", "ItemClass+Service"));
             Add(desc, "Sub-service", Described("subService", "ItemClass+SubService"));
             if (Get(meta, "level", "ItemClass+Level") is int level && level is >= 0 and <= 4)
                 Add(desc, "Level", new[] { "Level 1", "Level 2", "Level 3", "Level 4", "Level 5" }[level]);
             if (card.Kind is "Vehicle" or "Trailer") Add(desc, "Vehicle type", Described("vehicleType", "VehicleInfo+VehicleType"));
             Add(desc, "Tags", Described("steamTags", "System.String[]"));
-            Add(desc, "Triangles", Described("triangles", "System.Int32"));
-            if (Get(meta, "mods", "ModInfo[]") is int mods)
-                Add(desc, "Author’s mod list", Number(mods) + " recorded · requirements unknown");
+            void Link(string key, string title)
+            {
+                if (!meta.TryGetValue(key, out var field)) return;
+                Add("Asset references", title, field.Wire == "ColossalFramework.Packaging.Package+Asset" && field.Raw is string sum
+                    ? AssetReference(record, key, sum) : Version < 3 ? "Legacy reference" : "Repeated or invalid link");
+            }
+            Link("imageRef", "Asset image");
+            Link("steamPreviewRef", "Workshop preview");
+            Link("assetRef", "Asset object");
+            Link("userDataRef", "User data");
+            const string stats = "Recorded model statistics";
+            Add(stats, "Triangles", Described("triangles", "System.Int32"));
+            Add(stats, "Texture width (px)", Described("textureWidth", "System.Int32"));
+            Add(stats, "Texture height (px)", Described("textureHeight", "System.Int32"));
+            Add(stats, "LOD triangles", Described("lodTriangles", "System.Int32"));
+            Add(stats, "LOD texture width (px)", Described("lodTextureWidth", "System.Int32"));
+            Add(stats, "LOD texture height (px)", Described("lodTextureHeight", "System.Int32"));
         }
         if (road && elevations.TryGetValue(model, out string elevation) && elevation != null)
         {
@@ -458,7 +592,7 @@ internal sealed partial class Package
             if (((List<string[]>)linksFound).Count > 256) card.Notices.Add("Only the first 256 links are shown.");
         }
         if (vehicle && Get(info, "m_placementStyle", "ItemClass+Placement") is 2 &&
-            Records.Count(x => x.Name == model.Name) == 1 && model.Name == model.Value("name") && model.Warning == null)
+            recordsByName[model.Name].Count() == 1 && model.Name == model.Value("name") && model.Warning == null)
         {
             foreach (var vehiclePart in Rows.Where(x => x.Kind == "COMPONENT" && x.Name == "VehicleInfo" &&
                 x.Index != model.Index && !x.Info.ContainsKey("assetLinksPartial") && x.Info.ContainsKey("assetLinks")).Take(256))
@@ -469,7 +603,7 @@ internal sealed partial class Package
                     Add(links, "Used by vehicle", Caption(ObjectName(parent)));
             }
         }
-        if (description || owner != null && !generated)
+        if (description || prefab)
         {
             string declared = description ? Requirements(meta, false, record.IsDescription && record.Error == null) : null;
             string saved = owner == null ? null : Requirements(info, true, model.Warning == null);
@@ -527,7 +661,7 @@ internal sealed partial class Package
         else Prefer("Class", "Gender", "Age phase", "Subculture", "Tiers", "Event Tiers", "Event", "Segment Flags", "Transport");
         if (card.Summary.Count < 3)
             Prefer("AI", "Template", "Service", "Required DLC", "Mod data keys", "Triangles");
-        if (card.Summary.Count < 3) Prefer(card.Rows.Where(x => x.Label != "Author’s mod list" && x.Group != "Package links").Select(x => x.Label).ToArray());
+        if (card.Summary.Count < 3) Prefer(card.Rows.Where(x => x.Group is not ("Asset references" or "Recorded model statistics" or "Package links")).Select(x => x.Label).ToArray());
         return card;
     }
 
@@ -561,7 +695,213 @@ internal sealed partial class Package
         if (blocks.Length > 256) card.Notices.Add("Only the first 256 metadata keys are shown.");
     }
 
-    private static void AddSettings(AssetCard card, Fields fields, string owner, bool network, bool brain, bool external = false)
+    internal void DescribeItems(AssetCard card, Func<string, bool> expand, Action<string, int, int> show)
+    {
+        foreach (var (label, items) in card.Collections)
+        {
+            if (!expand(label)) continue;
+            // Native finishes the children before reporting their enclosing element.
+            int first = 0;
+            bool page = true;
+            int total = items.Count > 128 ? items.Count(x => x.Parent < 0) : items.Count;
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                if (item.Parent >= 0) continue;
+                if (total > 128 && item.Index % 128 == 0)
+                    page = expand($"{label} {item.Index}–{Math.Min(item.Index + 127, total - 1)}");
+                if (!page) { first = i + 1; continue; }
+                string heading = item.Kind switch
+                {
+                    "NetInfo+Lane[]" => "Lane", "NetInfo+Segment[]" => "Segment", "NetInfo+Node[]" => "Node",
+                    "CitizenColors+ColorSet[]" => "Color set", "RaceEventAI+TierInfo[]" => "Tier",
+                    "ParadeGroupInfo+Performer[]" => "Performer", "CitizenInfo[]" => "Variation",
+                    _ => "Vehicle"
+                };
+                string title = heading + " " + item.Index;
+                if (heading == "Vehicle" || expand(title))
+                {
+                    show(item.Kind, item.Start, item.Size);
+                    bool children = true;
+                    for (int j = first; j < i; j++)
+                    {
+                        if (i - first > 128 && (j - first) % 128 == 0)
+                            children = expand($"{title} · entries {j - first}–{Math.Min(j + 127, i - 1) - first}");
+                        if (!children) continue;
+                        var child = items[j];
+                        string part = child.Kind switch
+                        {
+                            "ParadeGroupInfo+Performer[]" => "Performer", "Color" => "Color", _ => "Prop"
+                        };
+                        if (expand((heading == "Vehicle" ? heading : title) + " · " + part + " " + child.Index))
+                            show(child.Kind, child.Start, child.Size);
+                    }
+                }
+                first = i + 1;
+            }
+        }
+    }
+
+    internal void DescribeItem(string kind, int start, int size, Action<string, string> line)
+    {
+        var r = new Reader(data, start, size);
+        void Float(string label) => line(label, Real(r) ?? "Invalid number");
+        void Flag(string label, string type) => line(label, Definition(type, r.I32()) ?? "Unrecognized setting");
+        void Toggle(string label) => line(label, r.U8() switch { 0 => "No", 1 => "Yes", _ => "Invalid setting" });
+        void Pair(string prefix, string type, string suffix = "")
+        {
+            Flag(prefix + "Required" + suffix, type);
+            Flag(prefix + "Forbidden" + suffix, type);
+        }
+        void Text(string label, string type = null)
+        {
+            string name = r.Str(4096);
+            if (name.Length == 0) { line(label, type == null ? "Empty" : "Not assigned"); return; }
+            string text = Caption(name, type != null);
+            if (type != null)
+            {
+                bool local = LocalPrefab(name, type) != null;
+                text = text == null ? "Unresolved reference" : text + (local ? " · local" : " · not resolved locally");
+            }
+            line(label, text ?? "Name unavailable");
+        }
+        void Tags(string label)
+        {
+            int count = r.Count();
+            if (count == 0) line(label, "None");
+            for (int i = 0; i < count; i++)
+                if (i < 256) Text(label + " " + i);
+                else r.Str(4096);
+            if (count > 256) line(label, $"Showing 256 of {count}");
+        }
+
+        switch (kind)
+        {
+            case "NetInfo+Lane[]":
+                Float("Position");
+                Float("Width");
+                Float("Vertical Offset");
+                Float("Stop Offset");
+                Float("Speed Limit");
+                Flag("Direction", "NetInfo+Direction");
+                Flag("Lane Type", "NetInfo+LaneType");
+                Flag("Vehicle Type", "VehicleInfo+VehicleType");
+                Flag("Stop Type", "VehicleInfo+VehicleType");
+                line("Props", Number(r.I32()));
+                r.Skip(r.Remaining - (Version >= 9 ? 12 : 4));
+                Toggle("Allow Connect");
+                Toggle("Use Terrain Height");
+                Toggle("Center Platform");
+                Toggle("Elevated");
+                if (Version >= 9)
+                {
+                    Flag("Vehicle Category Part 1", "VehicleInfo+VehicleCategoryPart1");
+                    Flag("Vehicle Category Part 2", "VehicleInfo+VehicleCategoryPart2");
+                }
+                break;
+            case "Lane prop":
+                Pair("Flags ", "NetLane+Flags");
+                Pair("Start Flags ", "NetNode+Flags");
+                Pair("End Flags ", "NetNode+Flags");
+                Flag("Color Mode", "NetLaneProps+ColorMode");
+                Text("Prop", "PropInfo");
+                Text("Tree", "TreeInfo");
+                line("Position", Position(r) ?? "Invalid position");
+                Float("Angle");
+                Float("Segment Offset");
+                Float("Repeat Distance");
+                Float("Min Length");
+                Float("Corner Angle");
+                line("Probability", Number(r.I32()));
+                if (Version >= 8) Toggle("Upgradable");
+                if (Version >= 9)
+                {
+                    Pair("Start Flags ", "NetNode+Flags2", " 2");
+                    Pair("End Flags ", "NetNode+Flags2", " 2");
+                }
+                break;
+            case "NetInfo+Segment[]":
+            case "NetInfo+Node[]":
+                for (int i = 0; i < 4; i++) r.Str(4096);
+                if (kind == "NetInfo+Segment[]")
+                {
+                    Pair("Forward ", "NetSegment+Flags");
+                    Pair("Backward ", "NetSegment+Flags");
+                    if (Version >= 11)
+                    {
+                        Pair("Forward ", "NetSegment+Flags2", " 2");
+                        Pair("Backward ", "NetSegment+Flags2", " 2");
+                    }
+                    r.Skip(1);
+                    Toggle("Disable Bend Nodes");
+                    break;
+                }
+                Pair("Flags ", "NetNode+Flags");
+                Flag("Connect Group", "NetInfo+ConnectGroup");
+                Toggle("Direct Connect");
+                r.Skip(1);
+                if (Version >= 9)
+                {
+                    Pair("Flags ", "NetNode+Flags2", " 2");
+                    Tags("Tags Required");
+                    Tags("Tags Forbidden");
+                    Toggle("Forbid Any Tags");
+                    line("Min Segments with same Tags", Number(r.U8()));
+                    line("Max Segments with same Tags", Number(r.U8()));
+                    line("Min Segments with diff. Tags", Number(r.U8()));
+                    line("Max Segments with diff. Tags", Number(r.U8()));
+                }
+                break;
+            case "CitizenInfo[]": Text("Citizen", "CitizenInfo"); break;
+            case "CitizenColors+ColorSet[]":
+                Text("Name");
+                line("Colors", Number(r.I32()));
+                break;
+            case "Color":
+                Float("Red");
+                Float("Green");
+                Float("Blue");
+                Float("Alpha");
+                break;
+            case "RaceEventAI+TierInfo[]":
+                line("Max Participants", Number(r.I32()));
+                line("Event Cost", Number(r.I32()));
+                break;
+            case "ParadeGroupInfo+Vehicle":
+            case "ParadeGroupInfo+Performer[]":
+            case "ParadeGroupInfo+Prop[]":
+                if (kind == "ParadeGroupInfo+Vehicle") Text("Vehicle", "VehicleInfo");
+                else if (kind == "ParadeGroupInfo+Performer[]") Text("Citizen", "CitizenInfo");
+                else Text("Prop", "PropInfo");
+                line("Position", Position(r) ?? "Invalid position");
+                Float("Angle");
+                if (kind == "ParadeGroupInfo+Performer[]") Text("Prop Name");
+                if (kind == "ParadeGroupInfo+Vehicle")
+                {
+                    int count = r.Count();
+                    line("Performers", Number(count));
+                    for (int i = 0; i < count; i++) { r.Str(4096); r.Skip(16); r.Str(4096); }
+                    line("Props", Number(r.I32()));
+                }
+                break;
+        }
+    }
+
+    private Resource LinkedObject(Resource source, string type, string sum)
+    {
+        if (Version < 3 || sum.Length != 32 || source?.Kind != "COMPONENT") return null;
+        var matches = recordsBySum[sum];
+        if (matches.Count() != 1) return null;
+        var target = matches.First();
+        return target.Index != source.Index && target.Type == 1 && target.CanExport && target.Error == null && target.Warning == null &&
+            target.Value("stored") == sum && target.Value("root") == type && recordsByName[target.Name].Count() == 1
+            ? target : null;
+    }
+
+    private static string LinkStatus(string sum, Resource target) =>
+        sum.Length == 0 ? "Not assigned" : target == null ? "Unresolved reference" : "Linked";
+
+    private void AddSettings(AssetCard card, Fields fields, string owner, bool network, bool brain, bool external = false)
     {
         if (owner == null) return;
         var options = new List<(string Group, string Label, string Value, int Order)>();
@@ -576,7 +916,29 @@ internal sealed partial class Package
                 var (label, group, order) = Setting(type, pair.Key, wire);
                 if (label == null) { depth++; continue; }
                 if (sponsor && group == "Race Team") break;
-                string result = Display(wire, value);
+                if (value is ValueTuple<object, ItemSpans> collection)
+                {
+                    if (collection.Item2.Count > ItemLimit)
+                    {
+                        collection.Item2.RemoveAt(ItemLimit);
+                        card.Notices.Add(label + " · list incomplete. Showing only complete entries within the limit.");
+                    }
+                    card.Collections.Add((label, collection.Item2));
+                    value = collection.Item1;
+                }
+                string result;
+                if ((wire is "CitizenColors" or "MilestoneInfo") && value is string sum)
+                {
+                    var target = LinkedObject(brain ? card.AI : card.Info, wire, sum);
+                    result = LinkStatus(sum, target);
+                    if (target != null && wire == "CitizenColors")
+                    {
+                        var sets = new Fields();
+                        ReadCard(target, target, sets);
+                        AddSettings(card, sets, wire, false, false);
+                    }
+                }
+                else result = value is "" ? (wire == "System.String" ? "Empty" : "Not assigned") : Display(wire, value);
                 if (result != null)
                 {
                     if (network && order < 100) order += depth * 10;

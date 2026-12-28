@@ -13,6 +13,7 @@ internal static class Native
     {
         "System.String", "System.DateTime", "ColossalFramework.Packaging.Package+Asset",
         "UnityEngine.GameObject", "UnityEngine.Mesh", "UnityEngine.Material",
+        "CitizenColors", "RacerConfig", "MilestoneInfo",
         "BuildingInfoGen", "PropInfoGen", "TreeInfoGen", "VehicleInfoGen", "ItemClass",
         "CombinedMilestone", "ManualMilestone", "BuildingInfo", "TransportInfo", "NetInfo", "TreeInfo"
     };
@@ -89,7 +90,8 @@ internal static class Native
 
     public static Props Inspect(Reader r, int version, Action<int, int, string, string, Props> emit,
         out bool description, out int? triangles,
-        Action<int, string, int, string, string, int, int, string> report = null)
+        Action<int, string, int, string, string, int, int, string> report = null,
+        Action<int, string, int, int, int, int> item = null)
     {
         triangles = null;
         var info = new Props();
@@ -129,10 +131,13 @@ internal static class Native
             emit(r.Skip(size), size, "BLOB", name, new Props { ["context"] = path });
         }
 
-        int ArrayOf(int stride)
+        int ArrayOf(int stride, string kind = null, int parent = -1)
         {
             int count = r.Count(stride, r.Length);
-            r.Skip(count * stride);
+            int first = r.Skip(count * stride);
+            if (item != null && kind != null)
+                for (int j = 0; j < count; j++)
+                    item(offset, kind, j, parent, first + j * stride, stride);
             return count;
         }
 
@@ -153,11 +158,12 @@ internal static class Native
             return new InvalidDataException($"Unsupported field {context}.{key} ({type})");
         }
         // PackageHelper.CustomDeserialize. Nested parade arrays have fixed element types.
-        int Elements(string type, Props models = null)
+        int Elements(string type, Props models = null, int parent = -1)
         {
-            int count = r.Count();
+            int count = type == "ParadeGroupInfo+Vehicle" ? 1 : r.Count();
             for (int i = 0; i < count; i++)
             {
+                int begin = r.Position;
                 switch (type)
                 {
                     case "ModInfo[]": r.Str(4096); r.Skip(8); break;
@@ -175,24 +181,27 @@ internal static class Native
                         break;
                     case "VehicleInfo+Effect[]": Asset(models, "effect", r.Str(4096)); r.Skip(version >= 10 ? 24 : 16); break;
                     case "VehicleInfo+MeshInfo[]" or "ParadeGroupInfo+Prop[]": r.Str(4096); r.Skip(16); break;
+                    case "CitizenInfo[]" when version >= 12:
+                    case "BuildingInfo[]": r.Str(4096); break;
                     case "ParadeGroupInfo+Performer[]": r.Str(4096); r.Skip(16); r.Str(4096); break;
-                    case "ParadeGroupInfo+Vehicle[]":
+                    case "ParadeGroupInfo+Vehicle[]" or "ParadeGroupInfo+Vehicle":
                         r.Str(4096); r.Skip(16);
-                        Elements("ParadeGroupInfo+Performer[]");
-                        Elements("ParadeGroupInfo+Prop[]");
+                        Elements("ParadeGroupInfo+Performer[]", parent: i);
+                        Elements("ParadeGroupInfo+Prop[]", parent: i);
                         break;
-                    case "CitizenColors+ColorSet[]": r.Str(4096); ArrayOf(16); break;
+                    case "CitizenColors+ColorSet[]": r.Str(4096); ArrayOf(16, "Color", i); break;
                     case "NetInfo+Lane[]":
                         r.Skip(36);
                         int props = r.Count(66);
                         for (int j = 0; j < props; j++)
                         {
-                            r.Skip(28);
+                            int placement = r.Skip(28);
                             string prop = r.Str(4096);
                             if (prop.Length > 0) Asset(models, "laneProp", i.ToString(), j.ToString(), prop);
                             r.Str(4096); r.Skip(36);
                             if (version >= 8) r.Skip(1);
                             if (version >= 9) r.Skip(16);
+                            item?.Invoke(offset, "Lane prop", j, i, placement, r.Position - placement);
                         }
                         r.Skip(version >= 9 ? 12 : 4);
                         break;
@@ -206,6 +215,7 @@ internal static class Native
                         break;
                     default: throw Unsupported(type);
                 }
+                item?.Invoke(offset, type, i, parent, begin, r.Position - begin);
             }
             return count;
         }
@@ -326,7 +336,19 @@ internal static class Native
                     case "System.Boolean[]": ArrayOf(1); break;
                     case "System.Int32[]" or "System.Single[]" or "TerrainModify+Surface[]" or "DistrictPolicies+Policies[]":
                         ArrayOf(4); break;
-                    case "UnityEngine.Vector2[]" or "RaceEventAI+TierInfo[]": ArrayOf(8); break;
+                    case "UnityEngine.Vector2[]": ArrayOf(8); break;
+                    case "RaceEventAI+TierInfo[]": ArrayOf(8, type); break;
+                    case "ParadeGroupInfo+Vehicle" when owner == "ParadeGroupInfo" && key == "m_vehicle":
+                        Elements(type);
+                        break;
+                    // These arrays have a count but no element writer in PackageHelper.
+                    case "ParadePropInfo+Prop[]" when owner == "ParadePropInfo" && key == "m_props":
+                    case "RadioChannelInfo+State[]" when owner == "RadioChannelInfo" && key == "m_stateChain":
+                    case "CountdownAI+Clock[]" when owner == "CountdownAI" && key == "m_clocks":
+                    case "RandomRiskInvestmentAI+StateData[]" when key == "m_stateData" &&
+                        owner is ("RandomRiskInvestmentAI" or "ChirpCoinAI" or "HealthCareSectorRandomAI"):
+                        r.Count(0);
+                        break;
                     case "UnityEngine.Vector3[]": ArrayOf(12); break;
                     case "UnityEngine.Vector4[]" or "UnityEngine.Color[]" or "UnityEngine.Quaternion[]" or "VehicleInfo+VehicleDoor[]":
                         ArrayOf(16); break;
@@ -378,7 +400,8 @@ internal static class Native
                         if (component == "UnityEngine.SkinnedMeshRenderer") details["mesh"] = r.Str(128);
                         break;
                     default:
-                        if (component is not ("BuildingInfoSub" or "VehicleInfoSub") &&
+                        if (component is not ("BuildingInfoBase" or "VehicleInfoBase" or "BuildingInfoSub" or
+                            "VehicleInfoSub" or "ViewpointMarkerConfig") &&
                             !component.EndsWith("Info", StringComparison.Ordinal) && !component.EndsWith("AI", StringComparison.Ordinal))
                             throw new InvalidDataException("Unknown component");
                         if (details.ContainsKey("aiAssembly")) pendingAI = details;
@@ -440,7 +463,7 @@ internal static class Native
                     break;
                 default:
                     if (!root.EndsWith("MetaData", StringComparison.Ordinal) && !root.EndsWith("InfoGen", StringComparison.Ordinal) &&
-                        root != "AssetDataWrapper+UserAssetData") throw new InvalidDataException("Unknown object");
+                        root is not ("AssetDataWrapper+UserAssetData" or "CitizenColors" or "MilestoneInfo")) throw new InvalidDataException("Unknown object");
                     Fields(root, info);
                     break;
             }

@@ -18,7 +18,8 @@ internal sealed partial class Workshop
         internal string Name, Kind = "Unknown data", Sha256, External, Risk, Issue;
         internal int Size, Start, Packed, PreviewStart, PreviewSize;
         internal uint Crc;
-        internal bool Deflated, IsCrp, Ambiguous, HasCode, Calls, Skipped;
+        internal bool Deflated, IsCrp, Ambiguous, HasCode, Calls, Skipped, Possible, SoundPath;
+        internal bool? CodeRole; // null = no link, false = embedded image only, true = outer PE
         internal readonly Dictionary<Item, bool> Targets = new();
         internal readonly List<string> Notes = new();
         private int remaining = 32768;
@@ -59,6 +60,7 @@ internal sealed partial class Workshop
         {
             if (crp != this && crp.IsCrp)
             {
+                Possible |= !confirmed || !crp.Available;
                 bool known = Targets.TryGetValue(crp, out bool linked);
                 if (Targets.Count >= 128 && !known)
                 {
@@ -71,7 +73,9 @@ internal sealed partial class Workshop
             Note(evidence);
         }
 
-        internal string Priority => Risk != null ? "High risk" : Issue != null || Calls || Ambiguous ? "Needs review" : "—";
+        internal string Priority => Risk != null ? "High risk" :
+            Issue != null || Calls || Ambiguous || Possible || CodeRole == false || Skipped ? "Needs review" :
+            IsCrp || CodeRole == true || Targets.Count != 0 ? "—" : SoundPath ? "Needs review" : "Suspicious";
         internal bool Sample => !IsCrp && Size > 0 && Sha256 != null && (HasCode || Issue != null);
         internal bool Available => !Skipped && Sha256 != null;
 
@@ -397,6 +401,8 @@ internal sealed partial class Workshop
                     set.Matched += package.Matched;
                     set.Records += package.Records.Count;
                     var main = package.Records.Where(r => r.Name == package.Main).Take(2).ToArray();
+                    if (package.Records.Count == 0) file.Review("Empty CRP · no asset records.");
+                    else if (package.Main.Length != 0 && main.Length > 1) file.Review("Ambiguous main asset name.");
                     file.Kind = main.Length == 1 && main[0].IsDescription && main[0].Error == null
                         ? main[0].Value("assetType") ?? "CRP" : "CRP";
                     file.Note($"CRP v{package.Version} · {package.Name} · {package.Main} · MD5 {package.Matched}/{package.Records.Count}");

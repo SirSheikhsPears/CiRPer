@@ -80,7 +80,7 @@ internal sealed partial class CiRPer
         maps.CheckedChanged += (_, _) => Replan();
         constant.CheckedChanged += (_, _) => { if (maps.Checked) Replan(); };
         calculated.CheckedChanged += (_, _) => { if (maps.Checked) Replan(); };
-        materialChoice.SelectionChangeCommitted += (_, _) => Replan();
+        materialChoice.SelectionChangeCommitted += (_, _) => Replan(choice: materialChoice.SelectedIndex - 1);
         bar.HandleCreated += (_, _) => Arrange();
         return bar;
     }

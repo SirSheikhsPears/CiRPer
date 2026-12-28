@@ -252,10 +252,6 @@ internal sealed partial class CiRPer
         detailPage.SizeChanged += (_, _) =>
         {
             sample.Height = Math.Min(256, Math.Max(0, (detailPage.ClientSize.Height - review.Height) / 2));
-            bool compact = detailPage.ClientSize.Width - SystemInformation.VerticalScrollBarWidth < 412 * details.DeviceDpi / 96;
-            if (compactLinks == compact) return;
-            compactLinks = compact;
-            if (details.Visible && package != null) Describe();
         };
         sample.Cursor = Cursors.Hand;
         sample.Click += (_, _) => OpenTexture();
@@ -342,6 +338,7 @@ internal sealed partial class CiRPer
         obj.CheckedChanged += (_, _) => Replan();
         json.CheckedChanged += (_, _) => Replan();
         DpiChanged += (_, _) => FitColumns();
+        details.DpiChangedAfterParent += (_, _) => { if (details.Visible && hasLinks) Describe(); };
         open.Click += async (_, _) => await LoadFile();
         export.Click += async (_, _) => await SaveZip();
         FormClosing += (_, e) => { if (busy && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
