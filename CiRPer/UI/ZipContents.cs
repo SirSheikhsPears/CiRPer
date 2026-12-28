@@ -18,6 +18,7 @@ internal sealed class ZipContents : Panel
         Text = "Planned files", TextAlign = ContentAlignment.MiddleLeft };
     private readonly Label totals = new() { Dock = DockStyle.Top, Height = 33, ForeColor = ZipMuted,
         TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+    private readonly ToolTip tip = new();
     private Package.ZipPlan plan;
     private Predicate<Resource> hidden;
     internal event Action<string, string, Resource> OutputChanged;
@@ -48,7 +49,6 @@ internal sealed class ZipContents : Panel
         contents.Font = listFont;
         var bold = new Font(headingFamily, 11, FontStyle.Bold);
         var small = new Font(family, 10);
-        var tip = new ToolTip();
         var text = ColorTranslator.FromHtml("#D6DCDF");
         var amber = ColorTranslator.FromHtml("#EFD3A0");
         var background = new SolidBrush(Surface);
@@ -116,15 +116,20 @@ internal sealed class ZipContents : Panel
                     section ? ZipAccent : heading ? amber : indent || line.Omitted != null ? text : ZipWhite, flags);
             e.DrawFocusRectangle();
         };
+        int RowAt(Point point, out Rectangle bounds)
+        {
+            int i = contents.IndexFromPoint(point);
+            bounds = i >= 0 && i < contents.Items.Count ? contents.GetItemRectangle(i) : Rectangle.Empty;
+            return bounds.Contains(point) ? i : -1;
+        }
         contents.MouseMove += (_, e) =>
         {
-            int i = contents.IndexFromPoint(e.Location);
+            int i = RowAt(e.Location, out var bounds);
             var line = i < 0 ? null : (ZipLine)contents.Items[i];
             string help = line?.Note ?? "";
             if (tip.GetToolTip(contents) != help) tip.SetToolTip(contents, help);
             contents.Cursor = line?.Key != null || (line?.Omitted != null &&
-                (RestoreBox(contents.GetItemRectangle(i)).Contains(e.Location) ||
-                 CloseBox(contents.GetItemRectangle(i)).Contains(e.Location))) ? Cursors.Hand : Cursors.Default;
+                (RestoreBox(bounds).Contains(e.Location) || CloseBox(bounds).Contains(e.Location))) ? Cursors.Hand : Cursors.Default;
         };
         void Change(int index, bool dismiss = false)
         {
@@ -140,9 +145,8 @@ internal sealed class ZipContents : Panel
         contents.MouseUp += (_, e) =>
         {
             if (e.Button != MouseButtons.Left) return;
-            int i = contents.IndexFromPoint(e.Location);
+            int i = RowAt(e.Location, out var bounds);
             if (i < 0) return;
-            var bounds = contents.GetItemRectangle(i);
             if (((ZipLine)contents.Items[i]).Key != null || RestoreBox(bounds).Contains(e.Location)) Change(i);
             else if (CloseBox(bounds).Contains(e.Location)) Change(i, true);
         };
@@ -166,6 +170,8 @@ internal sealed class ZipContents : Panel
             if (!sameRows)
             {
                 contents.Items.Clear();
+                tip.SetToolTip(contents, "");
+                contents.Cursor = Cursors.Default;
                 if (!oneFile) zipName.Text = Clean(filename);
             }
             planned.Visible = plan?.Count > 0;

@@ -15,6 +15,7 @@ internal sealed partial class Package
     private readonly List<(Resource Owner, string Variant, int Index, string Mesh, string Material,
         string LodMesh, string LodMaterial)> tracks = new();
     private readonly List<(int Detail, int Lod)> lodObjects = new();
+    private readonly Dictionary<Resource, string> elevations = new();
     private bool relationshipPartial, relationshipLimited;
     private static readonly string[] ResourceRoots = { "", "UnityEngine.GameObject", "UnityEngine.Material",
         "UnityEngine.Texture2D", "UnityEngine.Mesh" };
@@ -526,7 +527,6 @@ internal sealed partial class Package
         }
 
         var components = Rows.Where(r => r.Layer == "object" && r.Kind == "COMPONENT" && r.Index.HasValue).ToLookup(r => r.Index.Value);
-        var elevations = new Dictionary<Resource, string>();
         var primary = names[Main].FirstOrDefault();
         var asset = primary != null && Unique(primary) && primary.Error == null && primary.Warning == null &&
             CompleteReferences(primary) && !primary.Info.ContainsKey("linkIssue") && primary.Type == 103 &&

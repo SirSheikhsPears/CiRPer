@@ -32,20 +32,40 @@ internal sealed partial class CiRPer
         r.Protected || r.Info.ContainsKey("assessment") || r.Value("classification") == "Unresolved content" ||
         r.Info.ContainsKey("content") || r.Info.ContainsKey("aiAssembly") ? Primary : Normal;
 
-    private void Describe()
+    private readonly HashSet<string> opened = new();
+    private readonly List<(int Start, int End, string Key)> headings = new();
+    private Package.AssetCard card;
+
+    private void ToggleDetails(int position)
+    {
+        foreach (var item in headings)
+            if (position >= item.Start && position <= item.End)
+            {
+                if (!opened.Add(item.Key)) opened.Remove(item.Key);
+                Describe(item.Key);
+                return;
+            }
+    }
+
+    private void Describe(string focus = null)
     {
         SampleButton();
-        int i = grid.CurrentCell?.RowIndex ?? -1;
-        if (package == null || i < 0 || i >= shown.Count)
+        headings.Clear();
+        var r = CurrentRow;
+        if (package == null || r == null)
         {
-            technical.Visible = false;
+            detailOwner = null;
+            card = null;
             details.Text = "No resource selected.";
             return;
         }
-        var r = shown[i];
-        if (expandedDetails != r) expandedDetails = null;
-        bool expandedInfo = expandedDetails != null;
-        int technicalStart = 0;
+        if (detailOwner != r)
+        {
+            opened.Clear();
+            card = package.PropertiesOf(r);
+            detailOwner = r;
+        }
+        int tableStart = 0, tableEnd = 0, caret = 0, technicalOffset = int.MaxValue;
         var record = RecordOf(r);
         string partial = record?.Value("partialObject");
         bool description = r.Type == 103 && r.IsDescription && r.Error == null;
@@ -126,10 +146,12 @@ internal sealed partial class CiRPer
             Put(name + "\n", Primary, bold);
             Put("\n", Primary, gap);
         }
+        int column = Math.Min(170 * details.DeviceDpi / 96, Math.Max(90, details.ClientSize.Width / 2));
+        string Tab(string label) => TextRenderer.MeasureText(label, grid.Font).Width < column ? "\t" : "\n";
         void Line(string label, object value, bool warning = false)
         {
             if (value == null) return;
-            Put(Clean(label) + "\t", warning ? Attention : Secondary, label: true);
+            Put(Clean(label) + (text.Length >= technicalOffset ? "\t" : Tab(label)), warning ? Attention : Secondary, label: true);
             Put(Clean(value.ToString()) + "\n", warning ? Attention : Primary);
         }
 
@@ -137,8 +159,174 @@ internal sealed partial class CiRPer
         var shownImage = r.Type == 3 ? package.TextureImage(r) : r;
         var info = package.ImageInfo(shownImage);
         bool hasImage = info.Format != "—";
-        Put((!hasImage && name.Length > 42 ? Reader.Clip(name, 42) + "…" : name) + "\n", Primary, title);
+        bool Disclosure(string key, string label, bool nested = false)
+        {
+            bool open = opened.Contains(key);
+            int start = text.Length;
+            if (focus == key) caret = start;
+            Put((nested ? "    " : "") + (open ? "▼  " : "▶  ") + Clean(label) + "\n", nested ? ReaderBlue : Primary, bold);
+            headings.Add((start, text.Length - 1, key));
+            Put("\n", Primary, gap);
+            return open;
+        }
         string displayType = pe == null ? TableType(r) : type;
+        string kind = pe != null ? "Executable" : card.Kind ?? (hasImage ? "Image" : r.Kind switch
+        {
+            "Mesh" => "Mesh", "Material" => "Material", "Texture2D" => "Texture",
+            "UNRESOLVED" or "UNKNOWN" => "Unidentified data", _ => "Resource"
+        });
+        Put(kind.ToUpperInvariant(), ReaderBlue, bold);
+        Put("\tDETAILS\n", Secondary);
+        int headerEnd = text.Length;
+        Put(Clean(card.Title ?? (card.Kind != null || r.Layer == "object" ? kind : Package.Caption(name) ?? kind)) + "\n", Primary, title);
+        Put("\t\t\n", Headings, rule);
+        bool first = true;
+        void Feature(string label, string value)
+        {
+            if (string.IsNullOrEmpty(value)) return;
+            Put(Clean(label) + Tab(label), Secondary, label: true);
+            Put(Clean(value) + "\n", first ? Accent : Primary, first ? bold : null);
+            Put("\n", Primary, gap);
+            first = false;
+        }
+        var entry = r.Entry ?? r;
+        var bytes = r.Bytes;
+        var api = metadata ? pe?.Code?.Api : null;
+        if (pe != null)
+        {
+            Feature("Context", pe.Code?.GameApi == null ? heading : heading + " · Cities: Skylines API reference");
+            if (api != null)
+            {
+                string parent = api.FirstOrDefault(x => !x.Interface).Target;
+                string contract = api.FirstOrDefault(x => x.Interface).Target;
+                string relation = pe.Code.ApiCount == 1 && pe.Code.ApiIssue == null
+                    ? (parent == null ? "Interface reference" : "Base class reference")
+                    : $"Links found · {(pe.Code.ApiIssue == null ? "" : "at least ")}{pe.Code.ApiCount}";
+                Feature("API relationship", bytes.Library.Split(',')[0] + " · " + relation);
+                if (parent != null) Feature("Base class", parent.Substring(parent.LastIndexOf('.') + 1));
+                if (contract != null) Feature("Interface", contract.Substring(contract.LastIndexOf('.') + 1));
+            }
+            if (metadata)
+            {
+                string key = Package.Caption(r.Value("key") ?? entry.Value("sourceBlock") ?? entry.Name);
+                Feature("Metadata", bytes?.Ambiguous == true ? "Multiple field declarations" :
+                    r.Value("scripted") == "True" ? "Scripted Flags" + (key == null ? "" : " · " + key) : key);
+                if (api == null && bytes?.Ambiguous != true)
+                    Feature("Declared library", Package.Caption((bytes == null ? entry.Library : bytes.Library)?.Split(',')[0]));
+            }
+            if (pe.Name == null) Feature("File type", fileType);
+            else Feature("Assembly", $"{fileType} · Version {pe.Version}");
+        }
+        else
+        {
+            foreach (var row in card.Summary) Feature(row.Label, row.Value);
+            if (r.Info.ContainsKey("containsPE")) Feature("Content", "Contains executable code");
+        }
+        if (hasImage)
+        {
+            Feature("Resolution", info.Resolution);
+            Feature("Format", info.Format);
+        }
+        if (first && r.Kind == "Mesh")
+        {
+            Feature("Vertices", r.Value("vertices"));
+            Feature("Triangles", r.SourceTriangles?.ToString("N0"));
+            Feature("Sub-meshes", r.Value("subMeshes"));
+        }
+        if (first && r.Kind == "Material") Feature("Settings", r.Value("properties"));
+        if (first) Put("No confirmed properties for this selection.\n", Secondary);
+
+        var notices = new HashSet<string>();
+        void Notice(string message, bool high = false)
+        {
+            if (notices.Add(message)) Put(Clean(message) + "\n", high ? Warning : Attention, bold);
+        }
+        void Review(Resource item)
+        {
+            if (item == null) return;
+            if (item.Danger != null)
+                Notice(item.Danger.Contains("under a PNG name") ? "High risk · An executable has a PNG name." :
+                    item.Danger.Contains("after PNG") ? "High risk · Executable code follows the PNG image." :
+                    "High risk · Executable code is embedded in image data.", true);
+            var inspectionResult = item.PE?.Code;
+            if (item.Check is string check)
+            {
+                if (check.StartsWith("High risk", StringComparison.Ordinal))
+                    Notice("High risk · No confirmed connection to the game, mod or asset.", true);
+                else if (check.StartsWith("Analysis incomplete · Duplicate full assembly identity", StringComparison.Ordinal))
+                    Notice("Multiple assemblies share the same identity.");
+                else if (check.EndsWith("Ambiguous local target.", StringComparison.Ordinal))
+                    Notice("More than one local library matches a dependency.");
+                else if (check.EndsWith("Local identity mismatch.", StringComparison.Ordinal) ||
+                    check.StartsWith("Analysis incomplete · Incompatible declaration from", StringComparison.Ordinal))
+                    Notice("A local library does not match the requested version or identity.");
+                else if (check.StartsWith("Analysis incomplete · No confirmed TypeDef for", StringComparison.Ordinal) ||
+                    check.StartsWith("Analysis incomplete · Unresolved declaration from", StringComparison.Ordinal))
+                    Notice("An asset declaration could not be matched to a unique local implementation.");
+                else if ((inspectionResult?.GraphIssue ?? inspectionResult?.ImportIssue ?? inspectionResult?.HintIssue) is string issue)
+                    Notice(issue);
+                else if (item.Warning == null && inspectionResult?.Incomplete != true && inspectionResult?.ApiIssue == null)
+                    Notice(check.EndsWith("no graph result.", StringComparison.Ordinal) ? "No dependency analysis is available for this file." :
+                        "A library dependency could not be confirmed.");
+            }
+            if (item.Error != null) Notice(item.Error);
+            if (item.Warning != null || item.Value("warning") != null)
+                Notice(item.PE?.Warning ?? "Some content could not be read.");
+            if (item.Value("review") == "No confirmed local userDataRef chain")
+                Notice("No link to an asset description was confirmed.");
+            if (item.AssetIssue != null || item.Value("assetAddress") != null) Notice("The linked asset could not be confirmed. Showing the description only.");
+            if (item.Value("linkIssue") != null) Notice("The mod data link could not be confirmed.");
+            if (item.Info.ContainsKey("partialPE")) Notice("Possible executable content could not be confirmed.");
+            if (item.Info.ContainsKey("scan")) Notice("The scan did not cover all content.");
+            if (item.Info.ContainsKey("assetLinksPartial") || item.Info.ContainsKey("resourceReferencesPartial"))
+                Notice("Some resource links could not be confirmed.");
+            if (inspectionResult?.Calls > 0) Notice("Code references · " + CodeInspection.Describe(inspectionResult.Operations));
+            if (inspectionResult?.Incomplete == true) Notice("Code inspection is incomplete.");
+            if (inspectionResult?.ApiIssue != null) Notice("Some API relationships could not be checked.");
+            if (item.Layer == "gap") Notice("Data was found outside the package index.");
+            if (item.Value("review") == "Container interior not inspected" && item.Issue != null)
+                Notice("The contents of this container were not inspected.");
+            if (item.Type == 51 && item.Value("review") != null) Notice("The complete assembly could not be confirmed.");
+        }
+        Review(r);
+        if (record != r) Review(record);
+        if (card.Data != record) Review(card.Data);
+        if (card.Info != r) Review(card.Info);
+        if (card.AI != r) Review(card.AI);
+        if (card.Model != record) Review(card.Model);
+        if (hiddenIssues.TryGetValue(r, out var hidden))
+        {
+            Notice("Expand the selected row to review the flagged content.", hidden.Priority == 2);
+            Review(hidden);
+        }
+        foreach (var message in card.Notices) Notice(message);
+        if (r.Protected) Put(r.CanSample ? "Export · Separate sample ZIP only.\n" : "Export unavailable · Uncertain boundaries.\n", Secondary);
+        Put("\t\t\n", Headings, rule);
+        if (card.Kind != null && Disclosure("properties", "Properties"))
+        {
+            if (card.Rows.Count == 0) Put("No additional settings were confirmed.\n", Secondary);
+            foreach (var group in card.Rows.GroupBy(x => x.Group).OrderBy(g =>
+                g.Key is "Asset description" or "Asset information" or "Connections" or "Mod data" or "Package links"))
+            {
+                if (!Disclosure("group:" + group.Key, group.Key, true)) continue;
+                string last = null;
+                foreach (var field in group)
+                {
+                    if (field.Source != last && field.Source != group.Key)
+                        Put(field.Source + "\n", Secondary, bold);
+                    last = field.Source;
+                    Line(field.Label, field.Value);
+                }
+                Put("\n", Primary, gap);
+            }
+        }
+        if (!Disclosure("technical", "Technical details"))
+        {
+            Render();
+            return;
+        }
+        technicalOffset = text.Length;
+        Put((!hasImage && name.Length > 42 ? Reader.Clip(name, 42) + "…" : name) + "\n", Primary, title);
         if (hasImage)
         {
             Line("Resolution", info.Resolution);
@@ -154,22 +342,9 @@ internal sealed partial class CiRPer
             string reason = child.Danger ?? child.Check ?? child.Issue ?? child.PE?.Code?.Summary;
             Put(Clean($"Expand for {child.Name} · {reason}") + "\n", AssessmentColor(child), bold);
         }
-        if (r.Protected) Put(r.CanSample ? "Protected bytes · separate analysis ZIP only.\n" :
-            "Protected bytes · unreliable record boundaries. Export unavailable.\n", Secondary);
-        var entry = r.Entry ?? r;
-        var bytes = r.Bytes;
         if (pe == null) Put(heading + "\n", AssessmentColor(r), bold);
-        else if (metadata || category == "Standalone assembly") Line("Context", heading);
-        var api = metadata ? pe?.Code?.Api : null;
         if (api != null && pe.Code.ApiCount > api.Count)
             Line("API relationships", $"Showing first {api.Count} of {(pe.Code.ApiIssue == null ? "" : "at least ")}{pe.Code.ApiCount}");
-        if (api != null)
-            foreach (var link in api)
-            {
-                string basis = link.Interface ? "Interface reference · " + link.Target : "Base class reference";
-                Line("API relationship", $"{bytes.Library} · {basis}");
-                if (!link.Interface) Line("Base class", link.Target);
-            }
         void Declarations(string label)
         {
             if (bytes is { Ambiguous: false, Owner: { Length: > 0 } owner, Field: { Length: > 0 } })
@@ -244,7 +419,7 @@ internal sealed partial class CiRPer
         if (r.CanExport) Line("Original in ZIP", State(r));
 
         var relationships = package.RelationshipDetails(r, true).ToArray();
-        int tableStart = text.Length;
+        tableStart = text.Length;
         if (relationships.Length > 0)
         {
             Section("Resource relationships");
@@ -284,13 +459,11 @@ internal sealed partial class CiRPer
             foreach (string note in relationships)
                 Put(Clean(note) + "\n", Secondary);
         }
-        int tableEnd = text.Length;
+        tableEnd = text.Length;
         bool fold = relationships.Length > 0 || hasImage;
         bool fields = record != null && (r == record
             ? r.Info.ContainsKey("fields") || r.Value("root") == "UnityEngine.GameObject"
             : r.Layer == "object" && (r.Info.ContainsKey("fields") || r.Kind == "UNRESOLVED"));
-        technical.Visible = fold || fields;
-        technical.Text = (expandedInfo ? "− " : "+ ") + (fields ? "Stored fields" : "Technical details");
         Section("Technical information");
         Line("Content type", pe == null ? type : (pe.Kind == "DOTNET" ? ".NET " : "PE ") + fileType);
         Line("Metadata context", context, context == "Unresolved");
@@ -364,62 +537,81 @@ internal sealed partial class CiRPer
             foreach (var reference in pe.References) text.Append(Clean(reference)).Append('\n');
         }
 
-        if (!fold || expandedInfo)
+        if (fields)
         {
-            technicalStart = text.Length;
-            if (expandedInfo && fields)
-            {
-                Section("Stored fields");
-                package.DescribeFields(r, (label, value) => Line(label, value));
-            }
-            if (fold)
-            {
-                Section("Technical details");
-                Line("Record name", record?.Name);
-                Line("Byte range", r.Sha256 != null ? $"[{r.Offset}, {r.End})" : "Unavailable");
-                foreach (string link in package.RelationshipDetails(r, false)) Put(Clean(link) + "\n", Primary);
-            }
-            Section("Additional diagnostics");
-            if (name.Length > 42) Line("Display name", name);
-            Line("Original resource name", r.Name);
-            Line("Record index", r.Index);
-            Line("Original object name", record?.Value("name"));
-            Line("Kind / layer", r.Kind + " · " + r.Layer);
-            if (pe != null && r.Value("scripted") == "True")
-                Line("Path label", r.Value("roadBuilderNames") == "True" ? "Road Builder name set" : "ExpressionWrapper");
-            foreach (var pair in r.Info)
-                if (pair.Key is ("resourceReferences" or "assetLinks") && pair.Value is List<string[]> references)
-                {
-                    foreach (var reference in references) Line("Reference", string.Join(" · ", reference));
-                }
-                else if (pair.Key is not ("assessment" or "warning" or "review" or "linkIssue" or "scan" or "partialPE" or
-                    "aiAssembly" or "aiVersion" or "partialObject" or "unsupportedField" or "assetAddress") && !(description && pair.Key == "target") &&
-                    !(pair.Key == "keys" && r.Value("dictionary") != null))
-                    Line(pair.Key, pair.Value ?? "—");
+            Section("Stored fields");
+            package.DescribeFields(r, (label, value) => Line(label, value));
         }
+        if (card.AI != null && card.AI != r)
+        {
+            Line("AI component", card.AI.Name);
+            Line("Declared assembly", card.AI.Value("aiAssembly"));
+            Line("Declared version", card.AI.Value("aiVersion"));
+        }
+        if (card.Model != null && card.Model != record)
+        {
+            Section("Linked object");
+            Line("Asset", $"#{card.Model.Index} · {card.Model.Name}");
+            package.DescribeFields(card.Model, (label, value) => Line(label, value));
+        }
+        if (card.Data != null && card.Data != record)
+        {
+            Section("Linked mod data");
+            package.DescribeFields(card.Data, (label, value) => Line(label, value));
+        }
+        if (fold)
+        {
+            Line("Record name", record?.Name);
+            Line("Byte range", r.Sha256 != null ? $"[{r.Offset}, {r.End})" : "Unavailable");
+            foreach (string link in package.RelationshipDetails(r, false)) Put(Clean(link) + "\n", Primary);
+        }
+        Section("Additional diagnostics");
+        if (name.Length > 42) Line("Display name", name);
+        Line("Original resource name", r.Name);
+        Line("Record index", r.Index);
+        Line("Original object name", record?.Value("name"));
+        Line("Kind / layer", r.Kind + " · " + r.Layer);
+        if (pe != null && r.Value("scripted") == "True")
+            Line("Path label", r.Value("roadBuilderNames") == "True" ? "Road Builder name set" : "ExpressionWrapper");
+        foreach (var pair in r.Info)
+            if (pair.Key is ("resourceReferences" or "assetLinks") && pair.Value is List<string[]> references)
+            {
+                foreach (var reference in references) Line("Reference", string.Join(" · ", reference));
+            }
+            else if (pair.Key is not ("assessment" or "warning" or "review" or "linkIssue" or "scan" or "partialPE" or
+                "aiAssembly" or "aiVersion" or "partialObject" or "unsupportedField" or "assetAddress") && !(description && pair.Key == "target") &&
+                !(pair.Key == "keys" && r.Value("dictionary") != null))
+                Line(pair.Key, pair.Value ?? "—");
 
-        // Insert plain text once. Only the application supplies the formatting.
-        details.Text = text.ToString();
-        details.SelectAll();
-        details.SelectionFont = grid.Font;
-        details.SelectionColor = Primary;
-        details.SelectionHangingIndent = 0;
-        int column = 142 * details.DeviceDpi / 96;
-        details.SelectionTabs = new[] { column, Math.Max(column + 1, details.ClientSize.Width - 6) };
-        if (!compactLinks && tableEnd > tableStart)
+        Render();
+
+        void Render()
         {
-            details.Select(tableStart, tableEnd - tableStart);
-            details.SelectionTabs = new[] { 95, 128, 210, 316 }.Select(x => x * details.DeviceDpi / 96).ToArray();
+            // Insert plain text once. Only the application supplies the formatting.
+            details.Text = text.ToString();
+            details.SelectAll();
+            details.SelectionFont = grid.Font;
+            details.SelectionColor = Primary;
+            details.SelectionHangingIndent = 0;
+            details.SelectionTabs = new[] { column, Math.Max(column + 1, details.ClientSize.Width - 6) };
+            int edge = details.ClientSize.Width - TextRenderer.MeasureText("DETAILS", grid.Font).Width - 8;
+            details.Select(0, headerEnd);
+            details.SelectionTabs = new[] { Math.Max(1, edge) };
+            if (!compactLinks && tableEnd > tableStart)
+            {
+                details.Select(tableStart, tableEnd - tableStart);
+                details.SelectionTabs = new[] { 95, 128, 210, 316 }.Select(x => x * details.DeviceDpi / 96).ToArray();
+            }
+            foreach (var style in styles)
+            {
+                details.Select(style.Start, style.Length);
+                if (style.Label) details.SelectionHangingIndent = column;
+                details.SelectionColor = style.Ink;
+                if (style.Face != null) details.SelectionFont = style.Face;
+            }
+            details.Select(caret, 0);
+            details.ScrollToCaret();
         }
-        foreach (var style in styles)
-        {
-            details.Select(style.Start, style.Length);
-            if (style.Label) details.SelectionHangingIndent = column;
-            details.SelectionColor = style.Ink;
-            if (style.Face != null) details.SelectionFont = style.Face;
-        }
-        details.Select(expandedInfo ? technicalStart : 0, 0);
-        details.ScrollToCaret();
     }
 
 }

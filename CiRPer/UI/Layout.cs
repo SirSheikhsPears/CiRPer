@@ -236,17 +236,22 @@ internal sealed partial class CiRPer
         var detailPage = new Panel { Dock = DockStyle.Fill };
         detailPage.Controls.Add(details);
         detailPage.Controls.Add(sample);
-        technical.Dock = DockStyle.Bottom;
-        technical.Visible = false;
-        detailPage.Controls.Add(technical);
-        technical.Click += (_, _) =>
+        details.MouseUp += (_, e) =>
         {
-            expandedDetails = expandedDetails == CurrentRow ? null : CurrentRow;
-            Describe();
+            if (e.Button != MouseButtons.Left || details.SelectionLength != 0) return;
+            int pos = details.GetCharIndexFromPosition(e.Location);
+            if (e.Y < details.GetPositionFromCharIndex(pos).Y + details.Font.Height + 4)
+                ToggleDetails(pos);
+        };
+        details.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode != Keys.Enter || e.Modifiers != Keys.None) return;
+            e.SuppressKeyPress = true;
+            ToggleDetails(details.SelectionStart);
         };
         detailPage.SizeChanged += (_, _) =>
         {
-            sample.Height = Math.Min(256, Math.Max(0, (detailPage.ClientSize.Height - review.Height - technical.Height) / 2));
+            sample.Height = Math.Min(256, Math.Max(0, (detailPage.ClientSize.Height - review.Height) / 2));
             bool compact = detailPage.ClientSize.Width - SystemInformation.VerticalScrollBarWidth < 412 * details.DeviceDpi / 96;
             if (compactLinks == compact) return;
             compactLinks = compact;

@@ -48,8 +48,7 @@ internal sealed partial class CiRPer : Form
     private readonly ComboBox materialChoice = new() { Dock = DockStyle.Top, Visible = false,
         DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Canvas,
         ForeColor = Primary, AccessibleName = "Select material" };
-    private readonly Button technical = ActionButton("Technical details", Headings);
-    private Resource expandedDetails;
+    private Resource detailOwner;
     private bool compactLinks;
     private readonly HashSet<string> uncheckedFiles = new();
     private readonly HashSet<Resource> dismissed = new();
@@ -360,7 +359,7 @@ internal sealed partial class CiRPer : Form
                 return;
             }
             viewer?.Close();
-            expandedDetails = null;
+            detailOwner = null;
             materialChoice.Items.Clear();
             materialChoice.Visible = false;
             ShowImage(picked = null);
