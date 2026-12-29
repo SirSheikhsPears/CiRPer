@@ -96,14 +96,14 @@ internal sealed class TexturePreview : Form
         Invalidate();
     }
 
-    internal void Display(Bitmap result, string name, bool canGoBack, bool canGoForward)
+    internal void Display(Bitmap result, string name, bool canGoBack, bool canGoForward, bool sameMap = false)
     {
         image = result;
         Text = result?.Tag is Size size ? $"{name} · {size.Width} × {size.Height} — Texture Preview" : name + " · Unavailable";
         previous.Enabled = canGoBack;
         next.Enabled = canGoForward;
         if (image == null) percent.Text = "Unavailable";
-        else if (image.Size != resolution)
+        else if (image.Size != resolution && (!sameMap || resolution.IsEmpty))
         {
             resolution = image.Size;
             zoom = 0;
@@ -169,7 +169,7 @@ internal sealed class TexturePreview : Form
         float x = Center.X + pan.X - w / 2, y = Center.Y + pan.Y - h / 2;
         if (k == 1) { x = (float)Math.Round(x); y = (float)Math.Round(y); }
         e.Graphics.SetClip(new Rectangle(0, percent.Height, ClientSize.Width, ClientSize.Height - percent.Height));
-        e.Graphics.InterpolationMode = k >= 1 ? InterpolationMode.NearestNeighbor : InterpolationMode.HighQualityBilinear;
+        e.Graphics.InterpolationMode = w >= image.Width ? InterpolationMode.NearestNeighbor : InterpolationMode.HighQualityBilinear;
         e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
         e.Graphics.DrawImage(image, new RectangleF(x, y, w, h), new RectangleF(0, 0, image.Width, image.Height), GraphicsUnit.Pixel);
     }

@@ -9,6 +9,7 @@ internal sealed partial class CiRPer
 {
     private sealed class ExportOption : CheckBox
     {
+        protected override Cursor DefaultCursor => Cursors.Hand;
         internal bool Round;
         protected override void OnPaint(PaintEventArgs e)
         {

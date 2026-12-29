@@ -238,13 +238,18 @@ internal sealed partial class CiRPer
         detailPage.Controls.Add(recordedSearch);
         detailPage.Controls.Add(results);
         recordedSearch.TextChanged += (_, _) => { if (recordedSearch.Visible) FilterLists(); };
+        results.MouseMove += (_, e) => results.Cursor =
+            results.HitTest(e.Location).Location == TreeViewHitTestLocations.PlusMinus ? Cursors.Hand : Cursors.Default;
         detailPage.Controls.Add(sample);
+        void PointDetails(Point p) => details.Cursor = DetailHit(p) >= 0 ? Cursors.Hand : Cursors.IBeam;
+        details.MouseMove += (_, e) => PointDetails(e.Location);
+        details.VScroll += (_, _) => PointDetails(details.PointToClient(Cursor.Position));
+        details.HScroll += (_, _) => PointDetails(details.PointToClient(Cursor.Position));
         details.MouseUp += (_, e) =>
         {
             if (e.Button != MouseButtons.Left || details.SelectionLength != 0) return;
-            int pos = details.GetCharIndexFromPosition(e.Location);
-            if (e.Y < details.GetPositionFromCharIndex(pos).Y + details.Font.Height + 4)
-                ToggleDetails(pos);
+            int pos = DetailHit(e.Location);
+            if (pos >= 0) ToggleDetails(pos);
         };
         details.KeyDown += (_, e) =>
         {
@@ -369,11 +374,12 @@ internal sealed partial class CiRPer
         {
             if (busy || package == null) return;
             foreach (var item in matches)
-                if ((!models || (item.Layer == "record" && item.Type == 4)) && item.CanExport && !excluded.Contains(item))
+                if (!models && item.Layer == "terrain") IncludeLayer(item.Name);
+                else if ((!models || (item.Layer == "record" && item.Type == 4)) && item.CanExport && !excluded.Contains(item))
                     manual.Add(item);
             RebuildSelection();
         }
-        var choices = new ContextMenuStrip { BackColor = Surface, ForeColor = Primary, ShowImageMargin = false };
+        var choices = new ContextMenuStrip { Cursor = Cursors.Hand, BackColor = Surface, ForeColor = Primary, ShowImageMargin = false };
         choices.Items.Add("Select All Models", null, (_, _) => SelectMatches(true));
         choices.Items.Add("Select All Resources", null, (_, _) => SelectMatches(false));
         all.Disposed += (_, _) => choices.Dispose();

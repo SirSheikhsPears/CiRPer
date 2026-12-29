@@ -61,10 +61,11 @@ internal sealed partial class Package
         return result;
     }
 
-    // One directory of bounded ranges per world. Each caller gets a fresh cursor.
-    private Reader Section(World w, string name)
+    // Index once. A header error applies to every section, a missing range only to its caller.
+    private bool ReadSections(World w)
     {
-        if (w.Sections == null)
+        if (w.Sections != null) return w.HeaderError == null;
+        try
         {
             w.Sections = new();
             var source = w.Source ?? throw new InvalidDataException("Missing simulation record.");
@@ -81,8 +82,13 @@ internal sealed partial class Package
                 return Text(r, true);
             }
             int version = StreamVersion();
-            if (version is < 154 or > 121034 || ObjectType() != "SimulationMetaData" + assembly)
-                throw new InvalidDataException("Unsupported simulation header.");
+            if (ObjectType() != "SimulationMetaData" + assembly)
+                throw new InvalidDataException("Unexpected simulation object type.");
+            if (version is < 154 or > 121034)
+            {
+                w.HeaderError = "This simulation version is not supported yet.";
+                return false;
+            }
             if (version >= 161) Text(r);
             Text(r);
             if (version >= 292) Text(r);
@@ -174,8 +180,17 @@ internal sealed partial class Package
                     w.Sections.Add(key, (start, end - 2 - start));
                 }
             w.Version = version;
+            return true;
         }
-        if (w.Version == 0) throw new InvalidDataException("Invalid simulation header.");
+        catch (InvalidDataException e)
+        {
+            w.HeaderError = "Could not read the simulation header. " + e.Message;
+            return false;
+        }
+    }
+
+    private Reader Section(World w, string name)
+    {
         if (!w.Sections.TryGetValue(name, out var span) && name == "MoreTrees") return null;
         if (span.Size == 0) throw new InvalidDataException("Unconfirmed simulation section: " + name);
         return new Reader(data, span.Start, span.Size);

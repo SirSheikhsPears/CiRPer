@@ -59,6 +59,8 @@ internal sealed partial class Package
         return $"resources/{i + 1:D6}_{Stem(name, "resource")}{suffix}";
     }
 
+    internal const string WorldPath = "derived/world/";
+
     internal sealed class ZipPlan
     {
         internal readonly Resource[] Originals, Excluded;
@@ -82,7 +84,7 @@ internal sealed partial class Package
         internal readonly Dictionary<(Resource Dds, string Map), HashSet<Resource>> Gaps = new();
         internal Dictionary<Resource, string> Saved;
         internal int DerivedCount;
-        internal const string ManifestName = "manifest.json";
+        internal const string ManifestName = "CiRPer Report.json";
         internal readonly string Guide;
         internal int Count => Saved.Count + DerivedCount == 0 ? 0 : Saved.Count + DerivedCount + (Guide == null ? 1 : 2);
 
@@ -140,7 +142,6 @@ internal sealed partial class Package
             bool materialSelected = false;
             foreach (var row in Originals)
             {
-                if (package.WorldOf(row) != null) continue;
                 if (maps && row.Type == 2) materialSelected = true;
                 if (maps && row.Kind == "DDS" && row.Layer == "file" && manual.Contains(row))
                     (loose ??= new HashSet<Resource>()).Add(row);
@@ -154,12 +155,12 @@ internal sealed partial class Package
             }
             if (package.world is World world)
             {
-                foreach (string file in world.Files.Keys)
+                foreach (string file in world.Available)
                 {
                     if (file.EndsWith(".txt", StringComparison.Ordinal) ? !Paths.ContainsKey(world.Root) :
                         !world.Included.Contains(file)) continue;
                     Guide = "README.txt";
-                    string output = "derived/world/" + file;
+                    string output = WorldPath + file;
                     Derived.Add((world.Root, output, file, output));
                 }
             }
@@ -226,7 +227,7 @@ internal sealed partial class Package
             else Remember(key);
             SetOutput(original, path, omit);
             if (original != null || !path.EndsWith(".png", StringComparison.Ordinal) ||
-                path.StartsWith("derived/world/", StringComparison.Ordinal)) return;
+                path.StartsWith(WorldPath, StringComparison.Ordinal)) return;
             if (!omit) Gaps.Remove((null, path));
             else
             {
@@ -291,6 +292,7 @@ internal sealed partial class Package
         using var writer = new StreamWriter(zip.CreateEntry(plan.Guide).Open(), new UTF8Encoding(false, true));
         writer.WriteLine($"CiRPer  |  {Label(Name)}  |  {Label(Main)}");
         writer.WriteLine("Included BIN files contain the original records. Unchecked inputs are not written.");
+        writer.WriteLine($"See {ZipPlan.ManifestName} for inspection results, outputs, face counts, channel omissions and DDS links.");
         if (plan.Derived.Any(d => d.Row.Type is 100 or 101))
         {
             foreach (var result in conversions.Where(c => c.Row.Type is 100 or 101))
@@ -306,9 +308,9 @@ internal sealed partial class Package
                     "FertileLand.png" => "Unfiltered fertility mask. Zero in forest cells by game rule.",
                     _ when file.EndsWith(".txt", StringComparison.Ordinal) =>
                         "Skyve CS1 > Import From Text. " +
-                        (file.EndsWith("/Assets.txt", StringComparison.Ordinal) ? "" :
+                        (file == WorldPath + Lists[1] ? "" :
                             "Mods recorded when saved, not proven requirements. " + world.Mods.Summary + ". ") +
-                        (file.EndsWith("/Mods.txt", StringComparison.Ordinal) ? "" :
+                        (file == WorldPath + Lists[0] ? "" :
                             "Direct asset uses only. Indirect or mod data may be missing. " +
                             (world.Missing.Count == 0 ? "" : "Incomplete · " + string.Join(", ", world.Missing))),
                     _ => "Unfiltered 8-bit resource mask for editing."
@@ -318,8 +320,7 @@ internal sealed partial class Package
             if (!chosen.Any(row => row.Type is 2 or 4) && plan.Maps.Count == 0) return;
         }
         writer.WriteLine("Open any listed OBJ in your 3D editor. Assign the textures below to each material manually.");
-        writer.WriteLine("OBJ omits vertex colors and tangents. See manifest.json for face counts and channel omissions. Material JSON lists shader settings and texture references.");
-        writer.WriteLine("See manifest.json for the complete list of exported DDS links.");
+        writer.WriteLine("OBJ omits vertex colors and tangents. Material JSON lists shader settings and texture references.");
         if (relationshipLimited || relationshipPartial) writer.WriteLine("Some resource links could not be confirmed.");
 
         foreach (var mesh in chosen.Where(r => r.Type == 4))
@@ -422,58 +423,164 @@ internal sealed partial class Package
         var paths = plan.Saved;
         var json = new JavaScriptSerializer();
         using var writer = new StreamWriter(zip.CreateEntry(ZipPlan.ManifestName).Open(), new UTF8Encoding(false, true));
+        // Keep large lists out of the serializer's per-value buffer.
+        void WriteList<T>(IEnumerable<T> values)
+        {
+            writer.Write('[');
+            bool more = false;
+            foreach (var value in values)
+            {
+                if (more) writer.Write(',');
+                writer.Write(json.Serialize(value));
+                more = true;
+            }
+            writer.Write(']');
+        }
+
         writer.Write("{\"source\":");
         writer.Write(json.Serialize(new { FileName, Sha256, Size, Name, Version, PackageVersion, Main,
             HeaderEnd, IndexEnd, DataStart, count = Records.Count, Matched, Warnings,
             origin = Origin.Owner.Title, relativePath = Origin.Name, entryId = Origin.Id, archiveSha256 = Origin.Owner.ArchiveHash,
             planned = plan.Count, written = plan.Count - skipped,
             guide = plan.Guide, manifest = ZipPlan.ManifestName, ddsContext = plan.Context }));
-        if (world != null && (world.Included.Count != 0 || plan.Paths.ContainsKey(world.Root)))
+        writer.Write(",\n\"inspection\":{\"version\":");
+        writer.Write(json.Serialize(typeof(Package).Assembly.GetName().Version.ToString()));
+        writer.Write(",\"exportedAt\":");
+        writer.Write(json.Serialize(DateTimeOffset.Now.ToString("o", System.Globalization.CultureInfo.InvariantCulture)));
+        writer.Write(",\"recordedModsNote\":\"Recorded at save time. Entries do not prove which mods are required.\",\"cards\":[");
+        bool comma = false;
+        ILookup<string, Resource> parents = null;
+        IEnumerable<Resource> Vehicles(string trailer)
         {
+            parents ??= (from part in VehicleCandidates()
+                         let parent = Records[part.Index.Value]
+                         where Valid(parent, 1) && parent.Warning == null
+                         from link in ((List<string[]>)part.Info["assetLinks"])
+                         where link[0] == "trailer"
+                         select (link, parent)).ToLookup(x => x.link[1], x => x.parent, StringComparer.Ordinal);
+            return parents[trailer].Distinct();
+        }
+        Func<string, IEnumerable<Resource>> vehicles = Vehicles;
+        var covered = new HashSet<Resource>();
+        // A stopped GameObject component can still expose preceding, fully decoded fields.
+        var interrupted = Rows.Where(r => r.Kind == "UNRESOLVED" && r.Layer == "object" && r.Index is int i &&
+            Valid(Records[i], 1) && Records[i].Info.ContainsKey("fieldStart") &&
+            (KindOf(r.Name) != null || r.Name.EndsWith("AI", StringComparison.Ordinal)));
+        foreach (var row in Records.Where(r => r.Type is 100 or 101 or 103).Concat(Records.Where(r => r.Type == 1)).Concat(interrupted))
+        {
+            if (covered.Contains(row)) continue;
+            bool metadata = row.Type is 100 or 101 or 103;
+            var card = row == world?.Root ? world.Card : row.CanExport && row.Error == null ? PropertiesOf(row, vehicles) : null;
+            if (!metadata && card?.Kind == null) continue;
+            if (comma) writer.Write(',');
+            comma = true;
+            writer.Write("{\"record\":");
+            writer.Write(json.Serialize(new { row.Index, row.Name, row.Kind, row.Sha256, md5 = row.Value("md5"),
+                row.Protected, row.Error, row.Warning, row.AssetIssue, model = card?.Model?.Index,
+                worldIssue = row.Type is 100 or 101 && row != world?.Root ? "Unconfirmed world metadata" : null }));
+            if (card?.Kind != null)
+            {
+                if (card.Model != null) covered.Add(card.Model);
+                if (card.Data != null) covered.Add(card.Data);
+                writer.Write(",\"asset\":");
+                writer.Write(json.Serialize(new { card.Kind, card.Title, card.Notices,
+                    summary = card.Summary.Select(x => new { x.Label, x.Value }) }));
+                writer.Write(",\"properties\":");
+                WriteList((card.Report ?? card.Rows).Select(x => new { x.Group, x.Label, x.Value, x.Source }));
+                if (card.Collections.Count != 0)
+                {
+                    writer.Write(",\"items\":[");
+                    bool more = false;
+                    foreach (var (label, items) in card.Collections)
+                        foreach (var item in items)
+                        {
+                            if (more) writer.Write(',');
+                            more = true;
+                            writer.Write("{\"group\":");
+                            writer.Write(json.Serialize(new { label, item.Kind, item.Index, item.Parent }));
+                            writer.Write(",\"fields\":[");
+                            bool another = false;
+                            DescribeItem(item.Kind, item.Start, item.Size, (key, value) =>
+                            {
+                                if (another) writer.Write(',');
+                                writer.Write(json.Serialize(new { label = key, value }));
+                                another = true;
+                            }, full: true);
+                            writer.Write("]}");
+                        }
+                    writer.Write(']');
+                }
+            }
+            if (metadata)
+            {
+                var mods = ModsOf(row);
+                string status = mods != null ? (mods.Count == mods.Entries.Count ? "Read" : "Partial") :
+                    row.ModStart == -1 && row.Warning == null && row.Error == null && !row.Protected ? "Not recorded" : "Unavailable";
+                writer.Write(",\"recordedMods\":");
+                writer.Write(json.Serialize(new { status, count = mods?.Count, read = mods?.Entries.Count, uniqueIds = mods?.Ids.Length }));
+                if (mods != null)
+                {
+                    writer.Write(",\"modEntries\":");
+                    WriteList(mods.Entries.Select(m => new { m.Name, m.Id }));
+                }
+            }
+            writer.Write('}');
+        }
+        writer.Write("],\"issues\":");
+        WriteList(Rows.Where(r => r.Priority != 0 || r.Protected).Select(r =>
+            new { r.Index, r.Layer, r.Offset, r.Size, r.Priority, r.Protected, r.Issue, r.Check, r.Danger }));
+        writer.Write('}');
+        if (world != null)
+        {
+            string reason = world.Source == null ? "No confirmed simulation record" : world.HeaderError;
+            int layers = Layers.Count(world.Files.ContainsKey);
             writer.Write(",\n\"world\":");
             writer.Write(json.Serialize(new { metadata = world.Root.Index, metadataSha256 = world.Root.Sha256,
-                simulationRecord = world.Source?.Index, recordedMods = world.Mods?.Summary,
-                usedAssets = world.Used == null ? "Not read" : !world.Read ? "Unavailable" :
-                    world.Missing.Count > 0 ? "Partial" : "Direct references in supported sections",
-                incomplete = world.Missing, imageErrors = world.Errors }));
+                simulationRecord = world.Source?.Index, simulationSha256 = world.Source?.Sha256,
+                simulationVersion = world.Version == 0 ? (int?)null : world.Version, recordedMods = world.Mods?.Summary,
+                usedAssets = reason ?? (world.Used == null ? "Not read" : !world.Read ? "Unavailable" :
+                    world.Missing.Count > 0 ? "Partial" : "Direct references in supported sections"),
+                definitions = world.Read ? world.Names : (int?)null, uniqueIds = world.Read ? world.Ids : (int?)null,
+                incomplete = world.Missing, imageErrors = world.Errors, available = world.Available,
+                terrain = reason ?? (layers == Layers.Length ? "Read" : layers > 0 ? "Partial" :
+                    world.Errors.Count == 0 ? "Not read" : "Unavailable") }));
+            if (world.Read)
+            {
+                writer.Write(",\n\"usedAssetGroups\":[");
+                comma = false;
+                foreach (var group in world.Used)
+                {
+                    if (comma) writer.Write(',');
+                    comma = true;
+                    writer.Write("{\"group\":");
+                    writer.Write(json.Serialize(group.Key));
+                    writer.Write(",\"workshopId\":");
+                    writer.Write(json.Serialize(char.IsDigit(group.Key[0]) ? group.Key : null));
+                    writer.Write(",\"definitions\":");
+                    WriteList(group);
+                    writer.Write('}');
+                }
+                writer.Write(']');
+            }
         }
-        writer.Write(",\n\"uncheckedFiles\":[");
-        bool comma = false;
-        foreach (string name in plan.Omitted)
-        {
-            if (comma) writer.Write(',');
-            writer.Write(json.Serialize(name));
-            comma = true;
-        }
+        writer.Write(",\n\"export\":{\"result\":");
+        writer.Write(json.Serialize(new { originalsWritten = paths.Count, generatedPlanned = plan.DerivedCount,
+            generatedWritten = plan.DerivedCount - skipped, skipped, uncheckedReason = "Deselected in ZIP Contents",
+            excludedReason = "Excluded by user", plan.Conflicts }));
+        writer.Write(",\"inputs\":");
+        WriteList(chosen.Select(r => new { r.Index, r.Layer, r.Offset, r.Size, r.Sha256, manual = plan.Manual.Contains(r),
+            planned = plan.Paths[r], written = paths.ContainsKey(r) }));
+        writer.Write("},\n\"uncheckedFiles\":");
+        WriteList(chosen.Select(r => plan.Paths[r]).Concat(plan.Derived.Select(d => d.Name))
+            .Concat(plan.Maps.Select(m => m.Name)).Where(plan.Omitted.Contains));
         // Deduplicate provenance for many children of the same physical asset.
-        writer.Write("],\n\"records\":[");
-        comma = false;
-        foreach (var index in chosen.Where(x => x.Index.HasValue).Select(x => x.Index.Value).Distinct())
-        {
-            if (comma) writer.Write(',');
-            writer.WriteLine();
-            writer.Write(json.Serialize(Records[index]));
-            comma = true;
-        }
-        writer.Write("],\n\"entries\":[");
-        comma = false;
-        foreach (var row in chosen)
-        {
-            if (!paths.TryGetValue(row, out string output)) continue;
-            if (comma) writer.Write(',');
-            comma = true;
-            writer.WriteLine();
-            writer.Write(json.Serialize(Description(output, row, plan.Manual.Contains(row))));
-        }
-        writer.Write("],\n\"excluded\":[");
-        comma = false;
-        foreach (var row in plan.Excluded)
-        {
-            if (comma) writer.Write(',');
-            writer.Write(json.Serialize(new { row.Index, row.Layer, row.Offset, row.Size, row.Sha256 }));
-            comma = true;
-        }
-        writer.Write("],\n\"modelUses\":[");
+        writer.Write(",\n\"records\":");
+        WriteList(chosen.Where(r => r.Index.HasValue).Select(r => r.Index.Value).Distinct().Select(i => Records[i]));
+        writer.Write(",\n\"entries\":");
+        WriteList(chosen.Where(paths.ContainsKey).Select(r => Description(paths[r], r, plan.Manual.Contains(r))));
+        writer.Write(",\n\"excluded\":");
+        WriteList(plan.Excluded.Select(r => new { r.Index, r.Layer, r.Offset, r.Size, r.Sha256 }));
+        writer.Write(",\n\"modelUses\":[");
         comma = false;
         foreach (var mesh in chosen.Where(r => r.Type == 4))
             if (relationships.TryGetValue(mesh, out var uses))
@@ -614,7 +721,7 @@ internal sealed partial class Package
                         if (plan.Omitted.Contains(outputName)) continue;
                         bool recorded = row.Type is 100 or 101;
                         bool imageOutput = recorded && role.EndsWith(".png", StringComparison.Ordinal);
-                        var inputRow = recorded && role != "Mods.txt" ? world.Source : row;
+                        var inputRow = recorded && role != Lists[0] ? world.Source : row;
                         paths.TryGetValue(inputRow, out string original);
                         string extension = null, reason = limit;
                         object geometry = null;
@@ -635,8 +742,8 @@ internal sealed partial class Package
                             derived.Add(new { original, metadata = row.Index, inputRow.Index, inputRow.Offset, inputRow.Size,
                                 sourceSha256 = inputRow.Sha256, simulationVersion = inputRow != row ? (int?)world.Version : null,
                                 output = outputName, length = bytes.Length, sha256 = Hex(hash.ComputeHash(bytes)),
-                                operation = imageOutput ? "Saved simulation layer" : role == "Mods.txt" ?
-                                    "Recorded mods" : role == "Assets.txt" ? "Used assets" : "Recorded mods and used assets" });
+                                operation = imageOutput ? "Saved simulation layer" : role == Lists[0] ?
+                                    "Recorded mods" : role == Lists[1] ? "Used assets" : "Recorded mods and used assets" });
                             continue;
                         }
                         derived.Add(new { original, row.Index, row.Offset, row.Size, sourceSha256 = row.Sha256,

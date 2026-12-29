@@ -92,10 +92,14 @@ internal sealed partial class CiRPer
         finally { results.EndUpdate(); }
     }
 
-    private void SaveMods()
+    private void SaveList(string name)
     {
-        if (mods.Ids.Length == 0) { Message("No Workshop IDs to save. " + mods.Summary); return; }
-        using var dialog = new SaveFileDialog { Filter = "Text file (*.txt)|*.txt", FileName = "Mods.txt",
+        bool onlyMods = name == Package.Lists[0];
+        if (onlyMods && mods.Ids.Length == 0) { Message("No Workshop IDs to save. " + mods.Summary); return; }
+        byte[] content = onlyMods ? mods.Txt : world.Files[name];
+        bool incomplete = name != Package.Lists[1] && mods.Entries.Count != mods.Count ||
+            !onlyMods && world.Missing.Count != 0;
+        using var dialog = new SaveFileDialog { Filter = "Text file (*.txt)|*.txt", FileName = name,
             DefaultExt = "txt", RestoreDirectory = true, OverwritePrompt = false, DereferenceLinks = false };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         try
@@ -104,19 +108,22 @@ internal sealed partial class CiRPer
             if (!path.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)) throw new IOException();
             Package.LocalFile(path, false);
             using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                file.Write(mods.Txt, 0, mods.Txt.Length);
-            Message("Saved " + mods.Summary, mods.Entries.Count != mods.Count);
+                file.Write(content, 0, content.Length);
+            string summary = onlyMods ? mods.Summary : name + (incomplete ? " · Partial read. Only readable IDs were saved." : "");
+            Message("Saved " + summary, incomplete);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or
             NotSupportedException or System.Security.SecurityException)
         { Message("TXT not completed. Choose a new .txt name in a writable local folder.", true); }
     }
 
-    private void PreviewWorld()
+    private void PreviewWorld(string start = null)
     {
-        var layers = Package.Layers.Where(world.Files.ContainsKey).ToArray();
-        int index = 0;
-        int side = layers[0] == "Heightmap.png" ? 1081 : 512;
+        var files = package.world.Files;
+        var layers = Package.Layers.Where(files.ContainsKey).ToArray();
+        int index = start == null ? 0 : Array.IndexOf(layers, start);
+        if (index < 0 || layers.Length == 0) return;
+        int side = layers[index] == Package.Layers[0] ? 1081 : 512;
         TexturePreview window = null;
         void MoveLayer(int step)
         {
@@ -131,13 +138,13 @@ internal sealed partial class CiRPer
             };
             window.BeginImage();
             Bitmap bitmap = null;
-            try { bitmap = package.PreviewImage(null, true, world.Files[file]); }
+            try { bitmap = package.PreviewImage(null, true, files[file]); }
             catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException or
                 IOException or InvalidDataException or NotSupportedException or OverflowException or
                 System.Runtime.InteropServices.ExternalException)
             { Message("Image preview failed. Try another layer.", true); }
             catch (OutOfMemoryException) { Message("Insufficient memory. Close the preview.", true); return; }
-            window.Display(bitmap, label, index > 0, index + 1 < layers.Length);
+            window.Display(bitmap, label, index > 0, index + 1 < layers.Length, sameMap: true);
         }
         using (window = new TexturePreview(Icon, new Size(side, side), MoveLayer))
         {
@@ -146,17 +153,41 @@ internal sealed partial class CiRPer
         }
     }
 
+    private int DetailHit(Point point)
+    {
+        if (busy || headings.Count == 0 || !details.ClientRectangle.Contains(point) ||
+            Control.MouseButtons == MouseButtons.Left && details.SelectionLength != 0) return -1;
+        int pos = details.GetCharIndexFromPosition(point);
+        var origin = details.GetPositionFromCharIndex(pos);
+        if (origin.X > point.X && pos > 0) origin = details.GetPositionFromCharIndex(--pos);
+        if (point.X < origin.X || point.Y < origin.Y || point.Y >= origin.Y + details.Font.Height + 4) return -1;
+        foreach (var item in headings)
+        {
+            if (pos < item.Start) break;
+            if (pos > item.End) continue;
+            var next = details.GetPositionFromCharIndex(pos + 1);
+            return point.X < (next.Y == origin.Y ? next.X : origin.X + details.Font.Height) ? pos : -1;
+        }
+        return -1;
+    }
+
     private async void ToggleDetails(int position)
     {
         foreach (var item in headings)
             if (position >= item.Start && position <= item.End)
             {
                 if (busy) return;
-                if (item.Key == "txt") { SaveMods(); return; }
-                if (item.Key == "preview") { PreviewWorld(); return; }
+                if (Package.Lists.Contains(item.Key)) { SaveList(item.Key); return; }
+                if (item.Key == "steam") { ShowImage(world.SteamPreview); return; }
+                if (item.Key == "snapshot") { ShowImage(world.Thumbnail); return; }
+                if (item.Key == "preview")
+                {
+                    PreviewWorld(detailOwner.Layer == "terrain" ? detailOwner.Name : null);
+                    return;
+                }
                 if (item.Key == "add")
                 {
-                    world.Included.UnionWith(Package.Layers.Where(world.Files.ContainsKey));
+                    foreach (string name in Package.Layers.Where(world.Files.ContainsKey)) IncludeLayer(name);
                     Replan(focus: item.Key);
                     return;
                 }
@@ -178,7 +209,8 @@ internal sealed partial class CiRPer
                         if (IsDisposed || Disposing || package != owner || owner.world != previous) return;
                         owner.world = next;
                         if (world == previous) world = next;
-                        if (!terrain && next.Files.Count != previous.Files.Count && selected.Contains(next.Root))
+                        if (terrain && next.Files.Count != previous.Files.Count) ShowRows(CurrentRow, item.Key);
+                        else if (!terrain && next.Files.Count != previous.Files.Count && selected.Contains(next.Root))
                             Replan(focus: item.Key);
                         else if (details.Visible && world == next) Describe(item.Key);
                     }
@@ -238,6 +270,7 @@ internal sealed partial class CiRPer
             detailOwner = r;
         }
         int tableStart = 0, tableEnd = 0, caret = 0, technicalOffset = int.MaxValue;
+        int[] tabs = null;
         var record = RecordOf(r);
         string partial = record?.Value("partialObject");
         bool description = r.Type == 103 && r.IsDescription && r.Error == null;
@@ -332,26 +365,31 @@ internal sealed partial class CiRPer
         var shownImage = r.Type == 3 ? package.TextureImage(r) : r;
         var info = package.ImageInfo(shownImage);
         bool hasImage = info.Format != "—";
+        void Link(string key, string label, bool primary = false)
+        {
+            int start = text.Length;
+            if (focus == key) caret = start;
+            Put(label, primary ? Primary : ReaderBlue, bold);
+            headings.Add((start, text.Length - 1, key));
+        }
         bool Disclosure(string key, string label, bool nested = false)
         {
             bool open = toggled.Contains(key) != key.StartsWith("properties/", StringComparison.Ordinal);
-            int start = text.Length;
-            if (focus == key) caret = start;
-            Put((nested ? "    " : "") + (open ? "▼  " : "▶  ") + Clean(label), nested ? ReaderBlue : Primary, bold);
-            headings.Add((start, text.Length - 1, key));
+            if (nested) Put("    ", Primary);
+            Link(key, (open ? "▼  " : "▶  ") + Clean(label), !nested);
             if (key == "mods")
             {
                 Put("    ", Primary);
-                int link = text.Length;
-                Put("Export mods to TXT", ReaderBlue, bold);
-                headings.Add((link, text.Length - 1, "txt"));
+                Link(Package.Lists[0], "Export mods to TXT");
             }
             Put("\n", Primary);
             Put("\n", Primary, gap);
             return open;
         }
         string displayType = pe == null ? TableType(r) : type;
-        string kind = pe != null ? "Executable" : card.Kind ?? (hasImage ? "Image" : r.Kind switch
+        bool simulation = r == world?.Source;
+        string kind = simulation ? displayType : r.Layer == "terrain" ? "Terrain image" :
+            pe != null ? "Executable" : card.Kind ?? (hasImage ? "Image" : r.Kind switch
         {
             "Mesh" => "Mesh", "Material" => "Material", "Texture2D" => "Texture",
             "UNRESOLVED" or "UNKNOWN" => "Unidentified data", _ => "Resource"
@@ -369,6 +407,19 @@ internal sealed partial class CiRPer
             Put(Clean(value) + "\n", first ? Accent : Primary, first ? bold : null);
             Put("\n", Primary, gap);
             first = false;
+        }
+        if (r.Layer == "terrain")
+        {
+            var source = package.world;
+            Feature("Generated from", $"{source.Card.Title} · {source.Card.Kind} simulation data #{source.Source.Index}");
+            bool height = r.Name == Package.Layers[0];
+            Feature("Resolution", height ? "1081 × 1081 px" : "512 × 512 px");
+            Feature("Format", height ? "PNG · 16-bit grayscale" : r.Name == Package.Layers[1] ? "PNG · 24-bit RGB" : "PNG · 8-bit grayscale");
+            Feature("Size", $"{r.Size:N0} bytes");
+            Link("preview", "Texture Preview");
+            Put("\n", Primary);
+            Render();
+            return;
         }
         var entry = r.Entry ?? r;
         var bytes = r.Bytes;
@@ -400,7 +451,16 @@ internal sealed partial class CiRPer
         }
         else
         {
-            foreach (var row in card.Summary) Feature(row.Label, row.Value);
+            if (simulation) Feature("Linked metadata", $"#{world.Root.Index} · {world.Root.Name}");
+            foreach (var row in card.Summary)
+                if (!simulation || row.Label == "City") Feature(row.Label, row.Value);
+            if (r == world?.Root && world.SteamPreview != null && world.Thumbnail != null)
+            {
+                Link("steam", "Show Steam Preview");
+                Put("    ", Primary);
+                Link("snapshot", "Show Thumbnail / Snapshot");
+                Put("\n", Primary);
+            }
             if (r.Info.ContainsKey("containsPE")) Feature("Content", "Contains executable code");
         }
         if (hasImage)
@@ -532,10 +592,11 @@ internal sealed partial class CiRPer
         }
         if (world != null)
         {
-            if (world.Source != null)
+            if (world.HeaderError != null) Notice(world.HeaderError);
+            else if (world.Source != null)
             {
                 if (world.Used == null) Disclosure("read", "Read used assets");
-                else if (!world.Read) Notice("Used assets unavailable. No supported section could be read. Try a complete save.");
+                else if (!world.Read) Notice("Used assets unavailable. No supported section could be read.");
                 else
                 {
                     if (world.Names != 0)
@@ -544,6 +605,16 @@ internal sealed partial class CiRPer
                             Put("Search below by name or Workshop ID. Expand a group to see full names.\n", Secondary);
                     }
                     else Line("Used assets", world.Missing.Count == 0 ? "0 in supported sections" : "None confirmed yet");
+                    if (world.Files.ContainsKey(Package.Lists[1]))
+                    {
+                        Link(Package.Lists[1], "Export assets to TXT");
+                        Put("\n", Primary);
+                    }
+                    if (world.Files.ContainsKey(Package.Lists[2]))
+                    {
+                        Link(Package.Lists[2], "Export mods and assets to TXT");
+                        Put("\n", Primary);
+                    }
                     if (world.Missing.Count != 0) Notice("Partial list. Some entries could not be matched or read. Check these groups in the game · " + string.Join(", ", world.Missing));
                     Put("Only direct uses found in this save. Other assets may still be needed.\n", Secondary);
                 }
@@ -556,17 +627,17 @@ internal sealed partial class CiRPer
                 {
                     Put("Preview does not select images. Importing the combined image may change resource placement.\n", Secondary);
                     Disclosure("preview", $"Preview ({available})");
-                    if (available > world.Included.Count) Disclosure("add", "Add to ZIP");
-                    if (world.Included.Count > 0) Put("Choose individual images in ZIP Contents.\n", Secondary);
+                    int chosenLayers = world.Included.Count(UsesLayer);
+                    if (available > chosenLayers) Disclosure("add", "Add to ZIP");
+                    if (chosenLayers > 0) Put("Choose individual images in ZIP Contents.\n", Secondary);
                     if (world.Version < 223) Put("This older save uses water for the shore layer.\n", Secondary);
                 }
             }
-            if (world.Files.Keys.Any(k => k.EndsWith(".txt", StringComparison.Ordinal)))
-                Put("Select this record for Skyve TXT files. Choose individual lists in ZIP Contents.\n", Secondary);
+            if (Package.Lists.Any(world.Files.ContainsKey))
+                Put("For TXT in ZIP, select the metadata record. Choose individual lists in ZIP Contents.\n", Secondary);
         }
         string State(Resource item) => plan?.Saved.ContainsKey(item) == true ? "Yes" :
             selected.Contains(item) ? "Input only" : excluded.Contains(item) ? "Excluded" : "No";
-        int[] tabs = null;
         var relationships = package.RelationshipDetails(r, true).ToArray();
         tableStart = text.Length;
         hasLinks = relationships.Length > 0;

@@ -50,11 +50,11 @@ internal sealed partial class CiRPer
             var row = shown[e.RowIndex];
             e.Value = e.ColumnIndex switch
             {
-                0 => selected.Contains(row),
+                0 => row.Layer == "terrain" ? UsesLayer(row.Name) : selected.Contains(row),
                 1 => Prefix(row) + Clean(package.DisplayName(row)),
                 2 => TableType(row),
                 3 => Clean(package.UsedBy(row)),
-                4 => row.Sha256 != null ? row.Size.ToString("N0") : "—",
+                4 => row.Sha256 != null || row.Layer == "terrain" ? row.Size.ToString("N0") : "—",
                 _ => null
             };
         };
@@ -127,13 +127,30 @@ internal sealed partial class CiRPer
             if (grid.SelectedRows.Count == 0) ShowImage(picked = null);
             else if (grid.Focused) Pick();
         };
+        int ActionAt(DataGridViewCellMouseEventArgs e)
+        {
+            if (busy || e.RowIndex < 0 || e.RowIndex >= shown.Count || e.X < 0) return -1;
+            var row = shown[e.RowIndex];
+            if (e.ColumnIndex == 0 && e.X < 18 * grid.DeviceDpi / 96 + 8)
+                return 0;
+            return e.ColumnIndex == 1 && e.X < 26 * grid.DeviceDpi / 96 && row.Layer == "record" &&
+                row.Index is int id && expandable.Contains(id) ? 1 : -1;
+        }
+        grid.CellMouseMove += (_, e) => grid.Cursor = ActionAt(e) switch
+        {
+            1 => Cursors.Hand,
+            0 when shown[e.RowIndex].CanExport || shown[e.RowIndex].Layer == "terrain" => Cursors.Hand,
+            _ => Cursors.Default
+        };
+        grid.CellMouseLeave += (_, _) => grid.Cursor = Cursors.Default;
         grid.CellMouseClick += (_, e) =>
         {
-            if (busy || e.Button != MouseButtons.Left || e.RowIndex < 0 || e.RowIndex >= shown.Count) return;
-            if (e.ColumnIndex == 0 && e.X < 18 * grid.DeviceDpi / 96 + 8) Toggle(e.RowIndex);
-            if (e.ColumnIndex != 1 || e.X < 0 || e.X >= 26 * grid.DeviceDpi / 96) return;
+            if (e.Button != MouseButtons.Left) return;
+            int action = ActionAt(e);
+            if (action < 0) return;
+            if (action == 0) { Toggle(e.RowIndex); return; }
             var row = shown[e.RowIndex];
-            if (row.Layer != "record" || row.Index is not int id || !expandable.Contains(id)) return;
+            int id = row.Index.Value;
             if (!expanded.Remove(id)) expanded.Add(id);
             ShowRows(row);
         };
@@ -168,6 +185,8 @@ internal sealed partial class CiRPer
     private string TableType(Resource r) => r.Layer switch
     {
         "object" when r.Kind == "COMPONENT" && r.Info.ContainsKey("aiAssembly") => "External AI (declared)",
+        "terrain" => "PNG (generated)",
+        "record" when r == package.world?.Source => package.world.Card.Kind + " simulation data",
         "record" when r.Value("partialObject") is string identity => identity,
         "record" when r.Kind == "ColossalFramework.Importers.Image" => "Image (serialized)",
         "record" when r.Kind is "Mesh" or "Material" or "Texture2D" => LabelOf(r) + " (serialized)",
@@ -176,7 +195,7 @@ internal sealed partial class CiRPer
         _ => LabelOf(r)
     };
 
-    private void ShowRows(Resource anchor = null)
+    private void ShowRows(Resource anchor = null, string focus = null)
     {
         if (package == null) return;
         string query = search.Text.Trim();
@@ -200,12 +219,20 @@ internal sealed partial class CiRPer
         int top = anchor == null ? -1 : grid.FirstDisplayedScrollingRowIndex;
         var first = top >= 0 && top < shown.Count ? shown[top] : null;
         if (anchor == null || picked != anchor) ShowImage(picked = null);
-        matches = package.Rows.Where(r => Include(r) && (query.Length == 0 || Match(package.DisplayName(r)) ||
+        var source = package.world?.Source;
+        bool Duplicate(Resource r) => source != null && r.Index == source.Index && r.Kind == "UNKNOWN" &&
+            r.Layer == "metadata" && r.Offset == source.Offset && r.Size == source.Size && r.Priority == 0;
+        matches = package.Rows.Where(r => !Duplicate(r) && Include(r) && (query.Length == 0 || Match(package.DisplayName(r)) ||
             Match(package.UsedBy(r)) || package.RelationshipDetails(r, false).Any(Match) || Match(r.Name) || Match(r.Kind) ||
             Match(TableType(r)) || Match(r.Sha256) || Match(r.PE?.Mvid) || Match(r.PE?.ModuleName) ||
             Match(r.Value("stored")) || Match(r.Value("context")) || Match(r.Value("path")) ||
             Match(r.Value("aiAssembly")) || Match(r.Value("aiVersion")) ||
             Match(r.Value("key")) || (r.Value("roadBuilderNames") == "True" && Match("Road Builder")))).ToList();
+        if (package.world is Package.World map && filter.SelectedItem is "All" or "Textures")
+            foreach (string name in Package.Layers)
+                if (map.Files.TryGetValue(name, out var bytes) && (Match(name) || Match("PNG (generated)")))
+                    matches.Add(anchor?.Layer == "terrain" && anchor.Name == name ? anchor :
+                        new Resource { Layer = "terrain", Kind = "PNG", Name = name, Size = bytes.Length });
         // Keep direct search hits and safety filters flat, even when their parent is absent.
         shown = matches;
         expandable.Clear();
@@ -246,7 +273,7 @@ internal sealed partial class CiRPer
             }
         }
         finally { listing = false; }
-        if (details.Visible) Describe();
+        if (details.Visible) Describe(focus);
         UpdateCount();
     }
 

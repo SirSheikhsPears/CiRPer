@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 
@@ -27,6 +26,7 @@ internal sealed partial class Package
 
     internal void UsedAssets(World w)
     {
+        if (!ReadSections(w)) return;
         w.Missing = new();
         var seen = new HashSet<string>();
         var entries = new List<(string Name, string Group)>();
@@ -48,10 +48,7 @@ internal sealed partial class Package
                 counted[index] = true;
                 string name = names[index];
                 if (!seen.Add(name)) continue;
-                int dot = name.IndexOf('.');
-                string id = dot > 0 && dot < name.Length - 1 &&
-                    ulong.TryParse(name.Substring(0, dot), NumberStyles.None, CultureInfo.InvariantCulture, out ulong value)
-                    ? WorkshopId(value) : null;
+                string id = WorkshopId(name, out int dot);
                 entries.Add((name, id ?? (dot >= 0 || name.EndsWith("_Data", StringComparison.Ordinal)
                     ? "Local / no Workshop ID" : "Built-in names / origin unverified")));
             }
@@ -92,9 +89,9 @@ internal sealed partial class Package
         var ids = w.Used.Select(g => g.Key).Where(id => char.IsDigit(id[0])).ToArray();
         w.Ids = ids.Length;
         if (!w.Read) return;
-        if (ids.Length > 0) w.Files.Add("Assets.txt", Skyve(ids));
+        if (ids.Length > 0) w.Files.Add(Lists[1], Skyve(ids));
         if (w.Mods != null && (ids.Length > 0 || w.Mods.Ids.Length > 0 && w.Missing.Count == 0))
-            w.Files.Add("Mods_Assets.txt", Skyve(w.Mods.Ids.Union(ids)));
+            w.Files.Add(Lists[2], Skyve(w.Mods.Ids.Union(ids)));
     }
 
     private static void Buildings(Reader r, int version, Use use)

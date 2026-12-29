@@ -27,7 +27,7 @@ internal sealed partial class CiRPer : Form
         BackColor = Surface, ForeColor = Primary, BorderStyle = BorderStyle.None,
         ScrollBars = RichTextBoxScrollBars.Both
     };
-    private readonly ComboBox filter = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 158,
+    private readonly ComboBox filter = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 158, Cursor = Cursors.Hand,
         FlatStyle = FlatStyle.Flat, BackColor = Surface, ForeColor = Primary, DrawMode = DrawMode.OwnerDrawFixed };
     private readonly TextBox search = new() { Width = 190, MaxLength = 256, AccessibleName = "Search",
         BorderStyle = BorderStyle.FixedSingle, BackColor = Surface, ForeColor = Primary };
@@ -47,7 +47,7 @@ internal sealed partial class CiRPer : Form
     private readonly ExportOption calculated = new() { Round = true, Text = "Z = f(X,Y)" };
     private readonly ComboBox materialChoice = new() { Dock = DockStyle.Top, Visible = false,
         DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Canvas,
-        ForeColor = Primary, AccessibleName = "Select material" };
+        ForeColor = Primary, Cursor = Cursors.Hand, AccessibleName = "Select material" };
     private Resource detailOwner;
     private readonly HashSet<string> uncheckedFiles = new();
     private readonly HashSet<Resource> dismissed = new();
@@ -92,8 +92,8 @@ internal sealed partial class CiRPer : Form
         if (row?.Protected == true) row = null;
         var image = row?.Layer == "record" && row.Type == 3 ? package?.TextureImage(row) :
             row?.Type is (100 or 101) && row.Name == package?.Main ? package?.Snapshot() : row;
-        if (image?.Layer != "file" || image.Kind is not ("DDS" or "PNG" or "JPEG") ||
-            package?.ImageSuffix(image) == null) image = null;
+        if (image?.Layer != "terrain" && (image?.Layer != "file" || image.Kind is not ("DDS" or "PNG" or "JPEG") ||
+            package?.ImageSuffix(image) == null)) image = null;
         if (wanted == image) return;
         wanted = image;
         sample.Visible = false;
@@ -115,7 +115,8 @@ internal sealed partial class CiRPer : Form
                 var request = pending ?? wanted;
                 var source = package;
                 Bitmap result = null;
-                try { result = await Task.Run(() => source.PreviewImage(request, window != null)); }
+                var png = request.Layer == "terrain" ? source.world.Files[request.Name] : null;
+                try { result = await Task.Run(() => source.PreviewImage(request, window != null, png)); }
                 catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException or
                     System.IO.IOException or System.IO.InvalidDataException or NotSupportedException or
                     ExternalException or OverflowException or OutOfMemoryException) { }
@@ -151,6 +152,7 @@ internal sealed partial class CiRPer : Form
     private void OpenTexture()
     {
         if (thumbnail == null || busy) return;
+        if (wanted.Layer == "terrain") { PreviewWorld(wanted.Name); return; }
         if (viewer == null)
         {
             // The main form is system-aware. Use physical pixels only for the viewer.
@@ -280,7 +282,7 @@ internal sealed partial class CiRPer : Form
         }
         if (oneFile && (png || original?.Kind == "DDS")) grid.Invalidate();
         ShowPlan(oneFile && !png);
-        if (details.Visible && (focus != null || hasLinks || toggled.Contains("technical"))) Describe(focus);
+        if (details.Visible && (focus != null || hasLinks || world?.Included.Count > 0 || toggled.Contains("technical"))) Describe(focus);
         if (oneFile) export.Enabled = plan.Count > 0;
         else UpdateCount();
     }
@@ -392,6 +394,7 @@ internal sealed partial class CiRPer : Form
             foreach (var row in next.Rows)
             {
                 set.Assess(next.Origin, row);
+                if (row.Type is 100 or 101 && row.Name == next.Main) next.WorldOf(row);
                 if (row.Priority != 0) issues++;
                 if (row.Priority == 2) high++;
                 if (row.PE == null) continue;

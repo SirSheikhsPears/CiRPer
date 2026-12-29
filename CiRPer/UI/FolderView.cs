@@ -15,7 +15,7 @@ internal sealed class FolderView
     private readonly Button inspectFile = ActionButton("Inspect CRP", Accent);
     private readonly ComboBox targets = new() { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList,
         DrawMode = DrawMode.OwnerDrawFixed, FlatStyle = FlatStyle.Flat, BackColor = Canvas, ForeColor = Primary,
-        AccessibleName = "CRP to inspect" };
+        Cursor = Cursors.Hand, AccessibleName = "CRP to inspect" };
     private readonly Panel left = new() { Dock = DockStyle.Fill, Visible = false, BackColor = Surface };
     private readonly Panel right = new() { Dock = DockStyle.Fill, Visible = false, BackColor = Surface };
     private readonly DataGridView files = new();

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
+using Property = (string Group, string Label, string Value, string Source);
 using Fields = System.Collections.Generic.Dictionary<string, (string Wire, object Raw)>;
 using ItemSpans = System.Collections.Generic.List<(string Kind, int Index, int Parent, int Start, int Size)>;
 
@@ -14,7 +15,8 @@ internal sealed partial class Package
     {
         internal string Title, Kind;
         internal Resource Model, Data, Info, AI;
-        internal readonly List<(string Group, string Label, string Value, string Source)> Rows = new();
+        internal readonly List<Property> Rows = new();
+        internal IEnumerable<Property> Report;
         internal readonly List<(string Label, string Value)> Summary = new();
         internal readonly List<(string Label, ItemSpans Items)> Collections = new();
         internal readonly List<string> Notices = new();
@@ -49,9 +51,9 @@ internal sealed partial class Package
         return code == 0 && set.Count != 0 ? string.Join(", ", set) : null;
     }
 
-    private static string Display(string wire, object value)
+    private static string Display(string wire, object value, bool full)
     {
-        if (value is string text) return wire is "System.Single" or "UnityEngine.Vector3" ? text : Caption(text);
+        if (value is string text) return full || wire is "System.Single" or "UnityEngine.Vector3" ? text : Caption(text);
         if (value is not int n) return null;
         if (wire.EndsWith("[]", StringComparison.Ordinal))
             return wire switch
@@ -87,7 +89,8 @@ internal sealed partial class Package
     private const int ItemLimit = 100000;
 
     // Retain offsets only for completed fields of the selection. Decode values on expansion.
-    private void ReadCard(Resource record, Resource first, Fields fields, Resource second = null, Fields other = null)
+    private void ReadCard(Resource record, Resource first, Fields fields, Resource second = null, Fields other = null,
+        bool full = false, Dictionary<string, object> stopped = null)
     {
         if (record == null || !record.CanExport || record.Error != null || first == null && second == null) return;
         ItemSpans items = null;
@@ -120,6 +123,7 @@ internal sealed partial class Package
                 if (type == "System.Single") raw = Real(value);
                 else if (type == "UnityEngine.Vector3") raw = Position(value);
                 else if (type == "ParadeGroupInfo+Vehicle") raw = "Recorded";
+                else if (full && type == "System.String[]") raw = value;
                 else if (type == "System.String[]")
                 {
                     int count = value.I32();
@@ -138,7 +142,7 @@ internal sealed partial class Package
             target[key] = (type, raw);
         }
         Native.Inspect(new Reader(data, record.Offset, record.Size), Version, (_, _, _, _, _) => { },
-            out _, out _, Capture, Item);
+            out _, out _, Capture, Item, capture: stopped == null ? null : (first.Offset - record.Offset, stopped));
     }
 
     private static object Get(Fields source, string key, string wire) =>
@@ -237,9 +241,25 @@ internal sealed partial class Package
         for (; type != null; type = ParentAI(type)) yield return type;
     }
 
-    internal AssetCard PropertiesOf(Resource row)
+    // Native has validated the complete field. Read each string only as the report consumes it.
+    private static IEnumerable<Property> Strings(Reader reader, string group, string label, string source)
+    {
+        int count = reader.Count();
+        if (count == 0) yield return (group, label, null, source);
+        for (int i = 0; i < count; i++)
+            yield return (group, label, reader.Str(4096), source);
+    }
+
+    private IEnumerable<Resource> VehicleCandidates(int? exclude = null) => Rows.Where(x =>
+        x.Kind == "COMPONENT" && x.Name == "VehicleInfo" && x.Index != exclude &&
+        !x.Info.ContainsKey("assetLinksPartial") && x.Info.ContainsKey("assetLinks"));
+
+    internal AssetCard PropertiesOf(Resource row, Func<string, IEnumerable<Resource>> vehicles = null)
     {
         var card = new AssetCard();
+        bool full = vehicles != null;
+        string Name(string value) => full ? value : Caption(value);
+        if (full) card.Report = card.Rows;
         if (row.Index is not int id) return card;
         Resource record = Records[id];
         bool interrupted = row.Kind == "UNRESOLVED" && row.Layer == "object" && record.Info.ContainsKey("fieldStart");
@@ -267,18 +287,20 @@ internal sealed partial class Package
         var ai = new Fields();
         if (description)
         {
-            ReadCard(record, record, meta);
-            card.Title = Caption(Get(meta, "name", "System.String") as string);
+            ReadCard(record, record, meta, full: full);
+            card.Title = Name(Get(meta, "name", "System.String") as string);
             if (Get(meta, "type", "CustomAssetMetaData+Type") is int && !record.Info.ContainsKey("resourceReferencesPartial") &&
                 record.Info.TryGetValue("assetType", out var tag) && tag is string kind)
                 card.Kind = kind;
             if (record.Value("target") is string target)
                 card.Data = Records.FirstOrDefault(x => x.SourceCount > 0 && x.Value("stored") == record.Value("userDataRef") && "#" + x.Index == target);
         }
-        card.Title ??= Caption(record.Value("name")) ?? Caption(record.Name);
+        card.Title ??= Name(record.Value("name")) ?? Name(record.Name);
         string expected = InfoType(card.Kind);
         Resource model = description ? (expected != null || card.Kind == "Unknown" ? record.Prefab : null) : record;
         Resource marker = null;
+        var stopped = full && interrupted && row.Name is ("BuildingInfo" or "VehicleInfo")
+            ? new Dictionary<string, object>() : null;
         if (model != null && model.CanExport && model.Error == null)
         {
             var parts = Rows.Where(x => x.Index == model.Index && x.Kind == "COMPONENT").ToArray();
@@ -314,7 +336,7 @@ internal sealed partial class Package
             }
 
             if (card.Info != null || card.AI != null) card.Model = model;
-            ReadCard(model, card.Info, info, card.AI, ai);
+            ReadCard(model, card.Info, info, card.AI, ai, full, stopped);
         }
         string owner = generated || colors ? root : card.Info?.Name;
         bool external = card.AI?.Value("aiAssembly") != null;
@@ -354,7 +376,9 @@ internal sealed partial class Package
             card.Notices.Add("The linked asset could not be confirmed. Showing the description only.");
         else if (required != null && card.AI == null && !mismatch && card.Info != null && owner != "EventInfo")
             card.Notices.Add("No single matching behaviour was confirmed.");
-        if (interrupted) card.Notices.Add("Reading stopped. Only completed fields are shown.");
+        if (full && meta.Values.Concat(info.Values).Concat(ai.Values).Any(field => field.Wire == null))
+            card.Notices.Add("Repeated fields were excluded.");
+        if (interrupted) card.Notices.Add(full ? record.Warning : "Reading stopped. Only completed fields are shown.");
         if (description && expected == null) card.Notices.Add("The asset type could not be confirmed.");
 
         string role = card.AI == null ? null : external ? "Custom behaviour" :
@@ -372,7 +396,7 @@ internal sealed partial class Package
         {
             if (!string.IsNullOrWhiteSpace(value)) card.Rows.Add((group, label, value, group));
         }
-        string Value(Fields fields, string key, string type) => Display(type, Get(fields, key, type));
+        string Value(Fields fields, string key, string type) => Display(type, Get(fields, key, type), full);
         string Own(string key, string type) => Value(info, key, type);
         string Described(string key, string type) => Value(meta, key, type);
         const string asset = "Asset information", desc = "Asset description", links = "Connections";
@@ -404,8 +428,8 @@ internal sealed partial class Package
                 var trailers = ((List<string[]>)assets).Where(x => x[0] == "trailer").Select(x => x[1]).ToArray();
                 if (trailers.Length == count)
                 {
-                    Add("Trailers", "Trailer asset", Caption(trailers[0]));
-                    if (Is("TrainAI")) Add("Trailers", "Last trailer", Caption(trailers[count - 1]));
+                    Add("Trailers", "Trailer asset", Name(trailers[0]));
+                    if (Is("TrainAI")) Add("Trailers", "Last trailer", Name(trailers[count - 1]));
                     var match = Records.Where(x => x.Name == trailers[0]).Take(2).ToArray();
                     if (match.Length == 1 && match[0] != model && Valid(match[0], 1) &&
                         match[0].Warning == null && match[0].Value("name") == trailers[0])
@@ -439,7 +463,7 @@ internal sealed partial class Package
         Add(asset, "AI", role);
         if (external && card.AI != null)
         {
-            Add(links, "AI library", Caption(card.AI.Value("aiAssembly")));
+            Add(links, "AI library", Name(card.AI.Value("aiAssembly")));
             Add(links, "Library version", card.AI.Value("aiVersion"));
         }
         bool prefab = owner != null && !generated && !colors && owner != "ViewpointMarkerConfig";
@@ -547,13 +571,15 @@ internal sealed partial class Package
                     CultureInfo.InvariantCulture, DateTimeStyles.None, out var stamp)
                     ? stamp.ToString("dd MMM yyyy, HH:mm:ss zzz", CultureInfo.InvariantCulture) : "Unrecognized date");
             if (Get(meta, "templateName", "System.String") is string template)
-                Add(desc, "Template", template.Length == 0 ? "Empty" : Caption(template) ?? "See stored name");
+                Add(desc, "Template", template.Length == 0 ? "Empty" : Name(template) ?? "See stored name");
             Add(desc, "Service", Described("service", "ItemClass+Service"));
             Add(desc, "Sub-service", Described("subService", "ItemClass+SubService"));
             if (Get(meta, "level", "ItemClass+Level") is int level && level is >= 0 and <= 4)
                 Add(desc, "Level", new[] { "Level 1", "Level 2", "Level 3", "Level 4", "Level 5" }[level]);
             if (card.Kind is "Vehicle" or "Trailer") Add(desc, "Vehicle type", Described("vehicleType", "VehicleInfo+VehicleType"));
-            Add(desc, "Tags", Described("steamTags", "System.String[]"));
+            if (full && Get(meta, "steamTags", "System.String[]") is Reader tags)
+                card.Report = card.Report.Concat(Strings(tags, desc, "Tags", desc));
+            else Add(desc, "Tags", Described("steamTags", "System.String[]"));
             void Link(string key, string title)
             {
                 if (!meta.TryGetValue(key, out var field)) return;
@@ -577,25 +603,42 @@ internal sealed partial class Package
             Add(asset, "Elevation", elevation == "Ground" ? "Basic" : elevation);
             foreach (var other in elevations.Where(x => x.Value != null && x.Key != model))
                 if (elevation == "Ground" || other.Value == "Ground")
-                    Add(links, other.Value == "Ground" ? "Basic" : other.Value, Caption(ObjectName(other.Key)));
+                    Add(links, other.Value == "Ground" ? "Basic" : other.Value, Name(ObjectName(other.Key)));
         }
-        if (card.Info != null && !card.Info.Info.ContainsKey("assetLinksPartial") &&
-            card.Info.Info.TryGetValue("assetLinks", out var linksFound))
+        var references = stopped ?? card.Info?.Info;
+        bool partialLinks = stopped != null || references?.ContainsKey("assetLinksPartial") == true;
+        if (full && partialLinks)
+            card.Notices.Add("Asset links incomplete. Stored names from limited or inconsistent lists do not confirm a link.");
+        if (references != null && (full || !partialLinks) && references.TryGetValue("assetLinks", out var linksFound))
         {
-            foreach (var link in ((List<string[]>)linksFound).Take(256))
+            var entries = (List<string[]>)linksFound;
+            IEnumerable<Property> Links()
             {
-                if (link[0] == "path" && Get(info, "m_paths", "BuildingInfo+PathInfo[]") != null)
-                    Add(links, "Path", Caption(link[2]));
-                if (link[0] == "trailer" && Get(info, "m_trailers", "VehicleInfo+VehicleTrailer[]") != null)
-                    Add(links, "Trailer", Caption(link[1]));
+                int paths = Get(info, "m_paths", "BuildingInfo+PathInfo[]") as int? ?? 0;
+                int trailers = Get(info, "m_trailers", "VehicleInfo+VehicleTrailer[]") as int? ?? 0;
+                string group = partialLinks ? "Recorded names (links unconfirmed)" : links;
+                int limit = full ? entries.Count : Math.Min(entries.Count, 256);
+                for (int i = 0; i < limit; i++)
+                {
+                    var link = entries[i];
+                    if (link[0] == "path" && paths-- > 0) yield return (group, "Path", link[2], group);
+                    if (link[0] == "trailer" && trailers-- > 0) yield return (group, "Trailer", link[1], group);
+                }
             }
-            if (((List<string[]>)linksFound).Count > 256) card.Notices.Add("Only the first 256 links are shown.");
+            if (full) card.Report = card.Report.Concat(Links());
+            else
+            {
+                foreach (var link in Links()) Add(links, link.Label, Caption(link.Value));
+                if (entries.Count > 256) card.Notices.Add("Only the first 256 links are shown.");
+            }
         }
         if (vehicle && Get(info, "m_placementStyle", "ItemClass+Placement") is 2 &&
             recordsByName[model.Name].Count() == 1 && model.Name == model.Value("name") && model.Warning == null)
         {
-            foreach (var vehiclePart in Rows.Where(x => x.Kind == "COMPONENT" && x.Name == "VehicleInfo" &&
-                x.Index != model.Index && !x.Info.ContainsKey("assetLinksPartial") && x.Info.ContainsKey("assetLinks")).Take(256))
+            if (full)
+                card.Report = card.Report.Concat(vehicles(model.Name).Where(p => p != model)
+                    .Select(p => (links, "Used by vehicle", ObjectName(p), links)));
+            else foreach (var vehiclePart in VehicleCandidates(model.Index).Take(256))
             {
                 var parent = Records[vehiclePart.Index.Value];
                 if (Valid(parent, 1) && parent.Warning == null && ((List<string[]>)vehiclePart.Info["assetLinks"])
@@ -625,11 +668,22 @@ internal sealed partial class Package
             Add(links, "Mod data link", "No reference recorded");
         if (description && !Origin.Owner.Single)
         {
+            const string packages = "Package links";
             foreach (var item in Origin.Targets.Where(x => x.Value))
-                Add("Package links", "Related package", Caption(item.Key.Name.Split('/').Last()));
-            var related = Origin.Owner.Files.Where(x => x.Targets.TryGetValue(Origin, out bool linked) && linked).Take(129).ToArray();
-            foreach (var file in related.Take(128)) Add("Package links", "Related file", Caption(file.Name.Split('/').Last()));
-            if (related.Length > 128) card.Notices.Add("Only the first 128 related files are shown.");
+                Add(packages, "Related package", full ? item.Key.Name : Caption(item.Key.Name.Split('/').Last()));
+            var related = Origin.Owner.Files.Where(x => x.Targets.TryGetValue(Origin, out bool linked) && linked);
+            if (full)
+            {
+                card.Report = card.Report.Concat(related.Select(file => (packages, "Related file", file.Name, packages)));
+                if (Origin.Owner.Incomplete || Origin.Owner.Files.Any(file => file.Ambiguous))
+                    card.Notices.Add("Package links may be incomplete. Only confirmed links are listed.");
+            }
+            else
+            {
+                var files = related.Take(129).ToArray();
+                foreach (var file in files.Take(128)) Add(packages, "Related file", Caption(file.Name.Split('/').Last()));
+                if (files.Length > 128) card.Notices.Add("Only the first 128 related files are shown.");
+            }
         }
 
         void Prefer(params string[] labels)
@@ -679,20 +733,41 @@ internal sealed partial class Package
         }
         if (dataRecord.SourceCount > 0)
         {
-            if (dataRecord.SourceCount == 1) Add("Linked asset", Caption(dataRecord.Prefab?.Value("name")) ?? "Description linked · asset unresolved");
+            if (dataRecord.SourceCount == 1)
+            {
+                string name = dataRecord.Prefab?.Value("name");
+                Add("Linked asset", (card.Report == null ? Caption(name) : dataRecord.Prefab?.CanExport == true ? name : null)
+                    ?? "Description linked · asset unresolved");
+            }
             else Add("Linked descriptions", Number(dataRecord.SourceCount));
         }
         else card.Notices.Add("No link to an asset description was confirmed.");
         Add("Mod data keys", dataRecord.Value("keys"));
         Resource block = selected.Entry ?? selected;
         var blocks = Rows.Where(b => b.Index == dataRecord.Index && b.Entry == null && b.Info.ContainsKey("valueRange") &&
-            (selected == dataRecord || b == (block.Entry ?? block))).Take(257).ToArray();
-        foreach (var b in blocks.Take(256))
+            (selected == dataRecord || b == (block.Entry ?? block)));
+        if (card.Report != null)
+        {
+            // Only indexed declarations, never the contents of the value ranges.
+            if (dataRecord.Protected) card.Notices.Add("Protected mod data. Only indexed declarations are listed.");
+            IEnumerable<Property> Keys()
+            {
+                foreach (var b in blocks)
+                {
+                    yield return ("Mod data", "Key", b.Value("sourceBlock") ?? b.Name, "Mod data");
+                    yield return ("Mod data", "Declared library", b.Library, "Mod data");
+                }
+            }
+            card.Report = card.Report.Concat(Keys());
+            return;
+        }
+        var shown = blocks.Take(257).ToArray();
+        foreach (var b in shown.Take(256))
         {
             Add("Key", Caption(b.Value("sourceBlock") ?? b.Name));
             Add("Declared library", Caption(b.Library));
         }
-        if (blocks.Length > 256) card.Notices.Add("Only the first 256 metadata keys are shown.");
+        if (shown.Length > 256) card.Notices.Add("Only the first 256 metadata keys are shown.");
     }
 
     internal void DescribeItems(AssetCard card, Func<string, bool> expand, Action<string, int, int> show)
@@ -742,7 +817,7 @@ internal sealed partial class Package
         }
     }
 
-    internal void DescribeItem(string kind, int start, int size, Action<string, string> line)
+    internal void DescribeItem(string kind, int start, int size, Action<string, string> line, bool full = false)
     {
         var r = new Reader(data, start, size);
         void Float(string label) => line(label, Real(r) ?? "Invalid number");
@@ -756,8 +831,9 @@ internal sealed partial class Package
         void Text(string label, string type = null)
         {
             string name = r.Str(4096);
+            if (full && type == null) { line(label, name); return; }
             if (name.Length == 0) { line(label, type == null ? "Empty" : "Not assigned"); return; }
-            string text = Caption(name, type != null);
+            string text = full ? name : Caption(name, type != null);
             if (type != null)
             {
                 bool local = LocalPrefab(name, type) != null;
@@ -770,9 +846,9 @@ internal sealed partial class Package
             int count = r.Count();
             if (count == 0) line(label, "None");
             for (int i = 0; i < count; i++)
-                if (i < 256) Text(label + " " + i);
+                if (full || i < 256) Text(label + " " + i);
                 else r.Str(4096);
-            if (count > 256) line(label, $"Showing 256 of {count}");
+            if (!full && count > 256) line(label, $"Showing 256 of {count}");
         }
 
         switch (kind)
@@ -904,6 +980,9 @@ internal sealed partial class Package
     private void AddSettings(AssetCard card, Fields fields, string owner, bool network, bool brain, bool external = false)
     {
         if (owner == null) return;
+        string source = external ? "External AI" : brain ? "AI" : KindOf(owner);
+        string Group(string group) => external ? "Declared AI settings" : group == "Properties" && network ? "Road Properties" :
+            group.Length == 0 ? source : group;
         var options = new List<(string Group, string Label, string Value, int Order)>();
         bool sponsor = owner == "RaceTeamInfo" && (card.Kind == "Sponsor" || Get(fields, "m_sponsor", "System.Boolean") is 1);
         foreach (var pair in fields)
@@ -916,6 +995,11 @@ internal sealed partial class Package
                 var (label, group, order) = Setting(type, pair.Key, wire);
                 if (label == null) { depth++; continue; }
                 if (sponsor && group == "Race Team") break;
+                if (value is Reader strings)
+                {
+                    card.Report = card.Report.Concat(Strings(strings, Group(group), label, source));
+                    break;
+                }
                 if (value is ValueTuple<object, ItemSpans> collection)
                 {
                     if (collection.Item2.Count > ItemLimit)
@@ -938,7 +1022,7 @@ internal sealed partial class Package
                         AddSettings(card, sets, wire, false, false);
                     }
                 }
-                else result = value is "" ? (wire == "System.String" ? "Empty" : "Not assigned") : Display(wire, value);
+                else result = value is "" ? (wire == "System.String" ? "Empty" : "Not assigned") : Display(wire, value, card.Report != null);
                 if (result != null)
                 {
                     if (network && order < 100) order += depth * 10;
@@ -947,12 +1031,10 @@ internal sealed partial class Package
                 break;
             }
         }
-        string source = external ? "External AI" : brain ? "AI" : KindOf(owner);
         var sorted = network ? options.OrderBy(x => x.Order) : options.OrderBy(x => x.Group.Length == 0)
             .ThenBy(x => x.Group, StringComparer.OrdinalIgnoreCase).ThenBy(x => x.Order)
             .ThenBy(x => x.Label, StringComparer.OrdinalIgnoreCase);
         foreach (var x in sorted)
-            card.Rows.Add((external ? "Declared AI settings" : x.Group == "Properties" && network ? "Road Properties" :
-                x.Group.Length == 0 ? source : x.Group, x.Label, x.Value, source));
+            card.Rows.Add((Group(x.Group), x.Label, x.Value, source));
     }
 }

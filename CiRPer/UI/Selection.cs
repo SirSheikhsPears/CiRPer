@@ -22,10 +22,26 @@ internal sealed partial class CiRPer
         Replan(added);
     }
 
+    private bool UsesLayer(string name) =>
+        package.world.Included.Contains(name) && !uncheckedFiles.Contains(Package.WorldPath + name);
+
+    private void IncludeLayer(string name)
+    {
+        package.world.Included.Add(name);
+        uncheckedFiles.Remove(Package.WorldPath + name);
+    }
+
     private void Toggle(int i)
     {
         if (busy || i < 0 || i >= shown.Count) return;
         var item = shown[i];
+        if (item.Layer == "terrain")
+        {
+            if (UsesLayer(item.Name)) package.world.Included.Remove(item.Name);
+            else IncludeLayer(item.Name);
+            Replan();
+            return;
+        }
         if (!item.CanExport) { Message(item.Protected ? "Protected range excluded from ordinary ZIP." : "No valid byte range to export.", true); return; }
         if (selected.Contains(item))
         {

@@ -92,7 +92,8 @@ internal static class Native
     public static Props Inspect(Reader r, int version, Action<int, int, string, string, Props> emit,
         out bool description, out int? triangles,
         Action<int, string, int, string, string, int, int, string> report = null,
-        Action<int, string, int, int, int, int> item = null, Resource record = null)
+        Action<int, string, int, int, int, int> item = null, Resource record = null,
+        (int Offset, Props Fields)? capture = null)
     {
         triangles = null;
         var info = new Props();
@@ -387,7 +388,7 @@ internal static class Native
             {
                 offset = r.Position;
                 context = $"GameObject[{i}]";
-                var details = new Props();
+                var details = capture is { } target && target.Offset == offset ? target.Fields : new Props();
                 string component = Header(r, out _, details);
                 if (component == null) continue;
                 context = component;

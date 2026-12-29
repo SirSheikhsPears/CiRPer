@@ -13,11 +13,13 @@ internal sealed partial class Package
     internal sealed class World
     {
         internal readonly AssetCard Card = new();
-        internal Resource Root, Source;
+        internal Resource Root, Source, SteamPreview, Thumbnail;
+        internal string HeaderError;
         internal ModList Mods;
         internal int Version;
         internal Dictionary<string, (int Start, int Size)> Sections;
         internal Dictionary<string, byte[]> Files = new();
+        internal IEnumerable<string> Available => Lists.Concat(Layers).Where(Files.ContainsKey);
         internal Dictionary<string, string> Errors = new();
         internal readonly HashSet<string> Included = new();
         internal ILookup<string, string> Used;
@@ -35,6 +37,7 @@ internal sealed partial class Package
     }
 
     internal World world;
+    internal static readonly string[] Lists = { "Mods.txt", "Assets.txt", "Mods & Assets.txt" };
 
     internal sealed class ModList
     {
@@ -49,11 +52,20 @@ internal sealed partial class Package
     private static string WorkshopId(ulong id) =>
         id is 0 or ulong.MaxValue ? null : id.ToString(CultureInfo.InvariantCulture);
 
+    private static string WorkshopId(string name, out int dot)
+    {
+        dot = name.IndexOf('.');
+        return dot > 0 && dot < name.Length - 1 &&
+            ulong.TryParse(name.Substring(0, dot), NumberStyles.None, CultureInfo.InvariantCulture, out ulong value)
+            ? WorkshopId(value) : null;
+    }
+
     private static byte[] Skyve(IEnumerable<string> ids) =>
         Encoding.ASCII.GetBytes(string.Concat(ids.Select(id => id + "\r\n")));
 
     internal ModList ModsOf(Resource row)
     {
+        if (world != null && row == world.Root) return world.Mods;
         if (row.ModStart < 0 || !row.CanExport || row.Error != null ||
             row.Type is not (100 or 101 or 103) || row.Value("root") != TypeName(row.Type)) return null;
         var list = new ModList();
@@ -81,8 +93,8 @@ internal sealed partial class Package
 
     internal World WorldOf(Resource row)
     {
+        if (world != null) return row == world.Root || row == world.Source ? world : null;
         if (!WorldRoot(row)) return null;
-        if (world != null) return world;
         var result = new World { Root = row, Mods = ModsOf(row) };
         var card = result.Card;
         var fields = new Fields();
@@ -101,8 +113,8 @@ internal sealed partial class Package
             DateTimeStyles.None, out var stamp) ? stamp.ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture) : date));
         show.Add(("Environment", Value("environment")));
         string theme = Value("mapThemeRef");
-        int dot = theme.IndexOf('.');
-        show.Add(("Map theme", dot >= 0 && dot < theme.Length - 1 ? theme.Substring(dot + 1) : theme));
+        string id = WorkshopId(theme, out int dot);
+        show.Add(("Map theme", id == null ? theme : theme.Substring(dot + 1) + " · Workshop ID " + id));
         if (map)
         {
             string Count(string key, string suffix = "") => Get(fields, key, "System.Int32") is int n && n >= 0
@@ -130,11 +142,13 @@ internal sealed partial class Package
             show.Add(("Funds", Value("cash")));
             show.Add(("Achievements", Get(fields, "achievementsDisabled", "System.Boolean") is int disabled
                 ? disabled == 0 ? "Enabled" : "Disabled" : Missing("achievementsDisabled")));
-            show.Add(("Snapshot", Snapshot() != null ? "Available" :
-                fields.ContainsKey("imageRef") ? "Unavailable" : Missing("imageRef")));
         }
+        (result.SteamPreview, string steam) = Snapshot(row, "steamPreviewRef");
+        (result.Thumbnail, string thumbnail) = Snapshot(row, "imageRef");
+        show.Add(("Steam Preview", steam));
+        show.Add(("Thumbnail / Snapshot", thumbnail));
 
-        if (result.Mods?.Ids.Length > 0) result.Files.Add("Mods.txt", result.Mods.Txt);
+        if (result.Mods?.Ids.Length > 0) result.Files.Add(Lists[0], result.Mods.Txt);
         if (row.Warning == null && CompleteReferences(row) &&
             Get(fields, "assetRef", "ColossalFramework.Packaging.Package+Asset") is string { Length: 32 } sum)
         {

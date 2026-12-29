@@ -13,27 +13,41 @@ internal sealed partial class Package
 {
     internal Resource Snapshot()
     {
-        var roots = Records.Where(r => r.Name == Main).Take(2).ToArray();
-        if (roots.Length != 1 || !roots[0].CanExport || roots[0].NeedsReview ||
-            !(roots[0].Type == 103 && roots[0].IsDescription || WorldRoot(roots[0]))) return null;
-        foreach (string key in new[] { "imageRef", "steamPreviewRef" })
+        if (world != null) return world.Thumbnail ?? world.SteamPreview;
+        var roots = recordsByName[Main];
+        if (roots.Count() != 1) return null;
+        var root = roots.First();
+        if (!root.CanExport || !(root.Type == 103 && root.IsDescription || WorldRoot(root))) return null;
+        return Snapshot(root, "imageRef").Image ?? Snapshot(root, "steamPreviewRef").Image;
+    }
+
+    private (Resource Image, string Status) Snapshot(Resource root, string key)
+    {
+        const string unresolved = "Unresolved image reference";
+        const string failed = "Image could not be read";
+        if (root.NeedsReview) return (null, "Image reference could not be read");
+        if (root.Info.ContainsKey(key + "Invalid")) return (null, unresolved);
+        string sum = root.Value(key);
+        if (string.IsNullOrEmpty(sum)) return (null, "Not included in this CRP");
+        var hits = recordsBySum[sum];
+        if (sum.Length != 32 || hits.Count() != 1) return (null, unresolved);
+        var hit = hits.First();
+        if (hit.Type != 3 || hit.Value("stored") != sum) return (null, unresolved);
+        if (hit.Error != null || hit.Warning != null) return (null, failed);
+        if (hit.Value("root") != "ColossalFramework.Importers.Image") return (null, unresolved);
+        var image = TextureImage(hit);
+        if (image == null || ImageSuffix(image) == null) return (null, failed);
+        string label = $"#{hit.Index} · {ImageInfo(image).Resolution}";
+        int Word(int offset) => System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(data, image.Offset + offset));
+        if (image.Kind == "PNG" && image.Size <= 4 * 1024 * 1024 && Word(16) <= 2048 && Word(20) <= 2048)
         {
-            string sum = roots[0].Value(key);
-            if (sum?.Length != 32 || roots[0].Info.ContainsKey(key + "Invalid")) continue;
-            var hits = Records.Where(r => string.Equals(r.Value("stored"), sum, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
-            if (hits.Length != 1 || hits[0].Type != 3 || hits[0].Value("stored") != sum ||
-                hits[0].Value("root") != "ColossalFramework.Importers.Image") continue;
-            var image = TextureImage(hits[0]);
-            if (image == null || ImageSuffix(image) != ".png" || image.Size > 4 * 1024 * 1024) continue;
-            int Word(int offset) => System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(data, image.Offset + offset));
-            if (Word(16) > 2048 || Word(20) > 2048) continue;
             int p = 33;
             while (p <= image.Size - 12 && Word(p + 4) == 0x49444154) p += 12 + Word(p);
-            if (p != image.Size - 12 || Word(p + 4) != 0x49454E44) continue;
-            return image;
+            if (p == image.Size - 12 && Word(p + 4) == 0x49454E44) return (image, label);
         }
-        return null;
+        return (null, label + " · Preview unavailable");
     }
+
     internal Bitmap Thumbnail() => Snapshot() is Resource image ? Thumbnail(data, image.Offset, image.Size) : null;
 
     internal static Bitmap Thumbnail(byte[] data, int offset, int size)
@@ -55,6 +69,7 @@ internal sealed partial class Package
 
     internal void TerrainFiles(World w)
     {
+        if (!ReadSections(w)) return;
         byte[][] cells = null;
         for (int i = 0; i < Layers.Length; i++)
         {
