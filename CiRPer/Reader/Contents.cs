@@ -179,26 +179,25 @@ internal sealed partial class Package
     }
 
     // Only the requested record is revisited. Native owns all field boundaries.
-    internal void DescribeFields(Resource row, Action<string, string> write, Func<int, int, bool> showMods = null)
+    internal void DescribeFields(Resource row, Action<string, string> write)
     {
         var record = Records[row.Index.Value];
         // Reserve one Display limit line, including the tab and newline.
         const int chars = 65536 - 41, rows = 1024 - 1;
         int budget = chars, lines = rows;
-        bool TryWrite(string label, string value)
+        void Add(string label, string value)
         {
+            if (budget <= 0) return;
             int cost = label.Length + value.Length + 2;
-            if (cost >= budget || lines == 0) return false;
+            if (cost >= budget || lines == 0)
+            {
+                write("Display limit", "Remaining entries omitted.");
+                budget = 0;
+                return;
+            }
             budget -= cost;
             lines--;
             write(label, value);
-            return true;
-        }
-        void Add(string label, string value)
-        {
-            if (budget <= 0 || TryWrite(label, value)) return;
-            write("Display limit", "Remaining entries omitted.");
-            budget = 0;
         }
 
         string root = record.Value("root");
@@ -226,15 +225,6 @@ internal sealed partial class Package
         var numbers = record.IsDescription ? new Dictionary<string, string>() : null;
         bool description = record.Type == 103 && root == "CustomAssetMetaData" && row == record;
         int named = 0, empty = 0;
-        List<(int Field, int Start, int Size)> modLists = null;
-        // Hold only the bounded field output until all completed mod lists are known.
-        var output = write;
-        List<(string Label, string Value)> fields = null;
-        if (description && showMods != null && record.Info.ContainsKey("mods"))
-        {
-            fields = new();
-            write = (label, value) => fields.Add((label, value));
-        }
         string Reference(string type, string key, string value)
         {
             bool asset = type == "ColossalFramework.Packaging.Package+Asset";
@@ -264,12 +254,6 @@ internal sealed partial class Package
             {
                 if (type == null) empty++;
                 else named++;
-                if (fields != null && key == "mods" && type == "ModInfo[]")
-                {
-                    modLists ??= new();
-                    modLists.Add((index, start, size));
-                    return;
-                }
             }
             if (budget <= 0 || row != record && record.Offset + offset != row.Offset) return;
             if (index < 0)
@@ -298,7 +282,7 @@ internal sealed partial class Package
                 bool mods = type == "ModInfo[]";
                 string note = mods ? " · recorded list only, dependencies unverified" : "";
                 Add(label, $"{type} · count {count} · {size} B at +{start}" + note);
-                if (count == 0) return;
+                if (count == 0 || mods && key == "mods") return;
                 string element = type.Substring(0, type.Length - 2);
                 if (!mods && element is not ("System.String" or "System.Boolean" or "System.Int32" or "System.Single" or
                     "UnityEngine.Vector2" or "UnityEngine.Vector3" or "UnityEngine.Vector4" or "UnityEngine.Quaternion" or
@@ -399,46 +383,6 @@ internal sealed partial class Package
             Add("Links", "Partial · invalid, repeated or limited references.");
         if (numbers != null && budget > 0)
             CompareModels(record, numbers, Add);
-        if (fields == null) return;
-
-        // Reserve five lines per list: heading and gap (31),
-        // explanation (85), range (50) and omission count (50).
-        write = output;
-        bool truncated = budget == 0;
-        int lists = Math.Min(modLists?.Count ?? 0, (rows - 1) / 5);
-        int omitted = (modLists?.Count ?? 0) - lists;
-        budget = chars - 216 * lists;
-        lines = rows - 5 * lists;
-        if (omitted > 0)
-        {
-            budget -= 46;
-            lines--;
-        }
-        foreach (var field in fields)
-            Add(field.Label, field.Value);
-        if (truncated) budget = 0;
-        for (int i = 0; i < lists; i++)
-        {
-            var list = modLists[i];
-            var mods = new Reader(data, record.Offset + list.Start, list.Size);
-            int count = mods.I32();
-            bool expanded = showMods(list.Field, count);
-            write("Saved list", "Recorded in this CRP. No requirement or link to a folder file is implied.");
-            if (!expanded) continue;
-            write($"[{list.Field}] mods", $"ModInfo[] · {list.Size} B at +{list.Start}");
-            int shown = 0;
-            while (shown < Math.Min(count, 256) && budget > 0 && lines > 0)
-            {
-                string name = mods.Str(4096);
-                ulong id = unchecked((ulong)mods.I64());
-                string prefix = name.Length == 0 || name == id.ToString() ? "" : name + " · ";
-                if (!TryWrite($"[{shown}]", prefix + (id is 0 or ulong.MaxValue
-                    ? $"No usable Workshop ID (stored {id})" : $"Workshop ID {id}"))) break;
-                shown++;
-            }
-            if (shown < count) write("List limit", $"Showing {shown} of {count} · {count - shown} omitted");
-        }
-        if (omitted > 0) write("List limit", $"{omitted} additional mod lists omitted.");
     }
 
     private void CompareModels(Resource metadata, Dictionary<string, string> numbers, Action<string, string> write)
@@ -513,7 +457,7 @@ internal sealed partial class Package
 
         if (owner.Type is >= 1 and <= 4 or >= 100)
         {
-            var info = Native.Inspect(new Reader(data, owner.Offset, owner.Size), Version, Emit, out owner.IsDescription, out owner.SourceTriangles);
+            var info = Native.Inspect(new Reader(data, owner.Offset, owner.Size), Version, Emit, out owner.IsDescription, out owner.SourceTriangles, record: owner);
             foreach (var pair in info) owner.Info[pair.Key] = pair.Value;
             owner.Warning = owner.Value("warning");
             if (info.ContainsKey("unsupportedField") && Valid(owner, 1))

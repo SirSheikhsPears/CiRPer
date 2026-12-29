@@ -82,7 +82,8 @@ internal static class Native
             component["aiVersion"] = ai.Groups["version"].Value;
             component["aiToken"] = aqn.Substring(aqn.LastIndexOf('=') + 1).ToLowerInvariant();
         }
-        if (type is "CustomAssetMetaData" or "AssetDataWrapper+UserAssetData" or "ColossalFramework.Packaging.Package+Asset")
+        if (type is "CustomAssetMetaData" or "MapMetaData" or "SaveGameMetaData" or
+            "AssetDataWrapper+UserAssetData" or "ColossalFramework.Packaging.Package+Asset")
             canonical = names.Length == 3 && Regex.IsMatch(names[2],
                 @"\AVersion=[0-9]+(?:\.[0-9]+){3}, Culture=neutral, PublicKeyToken=null\z");
         return type;
@@ -91,7 +92,7 @@ internal static class Native
     public static Props Inspect(Reader r, int version, Action<int, int, string, string, Props> emit,
         out bool description, out int? triangles,
         Action<int, string, int, string, string, int, int, string> report = null,
-        Action<int, string, int, int, int, int> item = null)
+        Action<int, string, int, int, int, int> item = null, Resource record = null)
     {
         triangles = null;
         var info = new Props();
@@ -270,10 +271,13 @@ internal static class Native
                 if (owner == "CustomAssetMetaData" && (key == "type" || type == "CustomAssetMetaData+Type") &&
                     (key != "type" || type != "CustomAssetMetaData+Type" || summary.ContainsKey("assetType")))
                     summary["resourceReferencesPartial"] = true;
-                if (owner == "CustomAssetMetaData" && key == "assetRef" &&
+                bool metadata = owner is "CustomAssetMetaData" or "MapMetaData" or "SaveGameMetaData";
+                if (metadata && key == "mods" && record != null)
+                    record.ModStart = record.ModStart == -1 && type == "ModInfo[]" ? valueStart : -2;
+                if (metadata && key == "assetRef" &&
                     (!canonical || type != "ColossalFramework.Packaging.Package+Asset" || summary.ContainsKey(key)))
                     summary["resourceReferencesPartial"] = true;
-                if (owner == "CustomAssetMetaData" && (key is "imageRef" or "steamPreviewRef") &&
+                if (metadata && (key is "imageRef" or "steamPreviewRef") &&
                     (!canonical || type != "ColossalFramework.Packaging.Package+Asset" || summary.ContainsKey(key)))
                     summary[key + "Invalid"] = true;
                 bool link = owner == "CustomAssetMetaData" && key == "userDataRef";
@@ -420,7 +424,8 @@ internal static class Native
             string root = Header(r, out bool knownIdentity) ?? throw new InvalidDataException("Empty object");
             context = root;
             info["root"] = root;
-            if (!knownIdentity && (root is "CustomAssetMetaData" or "AssetDataWrapper+UserAssetData"))
+            if (!knownIdentity) record = null;
+            if (!knownIdentity && (root is "CustomAssetMetaData" or "MapMetaData" or "SaveGameMetaData" or "AssetDataWrapper+UserAssetData"))
                 info["linkIssue"] = "Unsupported native type identity";
             string name = r.Str(2048);
             info["name"] = name;

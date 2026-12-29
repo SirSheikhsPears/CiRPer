@@ -184,18 +184,18 @@ internal sealed class ZipContents : Panel
             string derived = plan.DerivedCount == 1 ? "1 file" : $"{plan.DerivedCount:N0} files";
             if (sameRows)
             {
-                ((ZipLine)contents.Items[0]).Kind = originals;
+                if (plan.Originals.Length != 0) ((ZipLine)contents.Items[0]).Kind = originals;
                 if (plan.Derived.Count + plan.Maps.Count != 0)
-                    ((ZipLine)contents.Items[plan.Originals.Length + 1]).Kind = derived;
+                    ((ZipLine)contents.Items[plan.Originals.Length == 0 ? 0 : plan.Originals.Length + 1]).Kind = derived;
                 contents.Invalidate();
                 return;
             }
             void Add(string name, string kind, string note = null, Resource omitted = null,
                 string path = null, string key = null, Resource original = null) =>
                 contents.Items.Add(new ZipLine(name, kind, note, omitted, path, key, original));
-            if (plan.Originals.Length != 0)
+            if (plan.Originals.Length != 0 || plan.Derived.Count != 0)
             {
-                Add("resources/", originals);
+                if (plan.Originals.Length != 0) Add("resources/", originals);
                 foreach (var row in plan.Originals)
                 {
                     string path = plan.Paths[row];
@@ -207,7 +207,8 @@ internal sealed class ZipContents : Panel
                 if (plan.Derived.Count + plan.Maps.Count != 0)
                     Add("derived/", derived);
                 foreach (var item in plan.Derived)
-                    Add(System.IO.Path.GetFileName(item.Name), item.Row.Type == 4 ? "OBJ" : "JSON",
+                    Add(System.IO.Path.GetFileName(item.Name), item.Row.Type == 4 ? "OBJ" : item.Row.Type == 2 ? "JSON" :
+                        item.Name.EndsWith(".txt", StringComparison.Ordinal) ? "Skyve TXT" : "Generated PNG",
                         item.Name + " · Planned if supported", path: item.Name, key: item.Key);
                 foreach (var map in plan.Maps)
                     Add(map.Name.Substring("derived/".Length), "Generated PNG", map.Name + " · " + map.Property +

@@ -15,6 +15,7 @@ internal sealed class Resource
     public Dictionary<string, object> Info = new();
     public PeImage PE;
     internal int Type = -1;
+    internal int ModStart = -1;
     internal int SourceCount;
     internal int? SourceTriangles;
     internal Resource Prefab;

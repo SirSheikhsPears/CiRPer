@@ -9,6 +9,7 @@ internal sealed partial class CiRPer
         dismissed.Clear();
         markedDds.Clear();
         markedPng.Clear();
+        package?.world?.Included.Clear();
         uncheckedFiles.Clear();
         selected.Clear();
     }

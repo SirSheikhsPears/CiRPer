@@ -2,9 +2,11 @@
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Windows.Forms;
+using System.Threading.Tasks;
 
 namespace CrpInspector;
 
@@ -38,13 +40,165 @@ internal sealed partial class CiRPer
     private readonly List<(int Start, int End, string Key)> headings = new();
     private Package.AssetCard card;
 
-    private void ToggleDetails(int position)
+    private Package.World world;
+    private readonly TextBox recordedSearch = new() { Dock = DockStyle.Bottom, Visible = false, MaxLength = 256,
+        AccessibleName = "Search recorded names or Workshop IDs", BorderStyle = BorderStyle.FixedSingle,
+        BackColor = Canvas, ForeColor = Primary };
+
+    private Package.ModList mods;
+    private readonly TreeView results = new() { Dock = DockStyle.Bottom, Visible = false, ShowLines = false,
+        BackColor = Surface, ForeColor = Primary, BorderStyle = BorderStyle.None, AccessibleName = "Search results" };
+
+    private void FilterLists()
+    {
+        string query = recordedSearch.Text.Trim();
+        bool Match(string value) => value?.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+        var nodes = results.Nodes;
+        results.BeginUpdate();
+        try
+        {
+            nodes.Clear();
+            if (toggled.Contains("mods"))
+            {
+                for (int i = 0; i < mods.Entries.Count; i++)
+                {
+                    var (name, id) = mods.Entries[i];
+                    if (!Match(name) && !Match(id)) continue;
+                    if (nodes.Count == 256) { nodes.Add("More matches · narrow your search."); break; }
+                    string label = name.Length == 0 || name == id ? "" : Clean(name) + " · ";
+                    nodes.Add($"[{i}] {label}{id ?? "No Workshop ID"}");
+                }
+            }
+            else
+            {
+                int shown = 0;
+                foreach (var group in world.Used)
+                {
+                    bool numeric = char.IsDigit(group.Key[0]);
+                    bool all = query.Length == 0 || numeric && Match(group.Key);
+                    TreeNode parent = null;
+                    foreach (string value in group)
+                    {
+                        if (!all && !Match(value)) continue;
+                        if (++shown > 2048) { nodes.Add("More matches · narrow your search."); return; }
+                        parent ??= nodes.Add((numeric ? "Workshop " : "") + group.Key + $" ({group.Count()})");
+                        parent.Nodes.Add(Clean(value));
+                    }
+                    if (query.Length > 0) parent?.Expand();
+                }
+            }
+            if (nodes.Count == 0) nodes.Add("No matches. Try another name or ID.");
+        }
+        finally { results.EndUpdate(); }
+    }
+
+    private void SaveMods()
+    {
+        if (mods.Ids.Length == 0) { Message("No Workshop IDs to save. " + mods.Summary); return; }
+        using var dialog = new SaveFileDialog { Filter = "Text file (*.txt)|*.txt", FileName = "Mods.txt",
+            DefaultExt = "txt", RestoreDirectory = true, OverwritePrompt = false, DereferenceLinks = false };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            string path = dialog.FileName;
+            if (!path.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)) throw new IOException();
+            Package.LocalFile(path, false);
+            using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                file.Write(mods.Txt, 0, mods.Txt.Length);
+            Message("Saved " + mods.Summary, mods.Entries.Count != mods.Count);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or
+            NotSupportedException or System.Security.SecurityException)
+        { Message("TXT not completed. Choose a new .txt name in a writable local folder.", true); }
+    }
+
+    private void PreviewWorld()
+    {
+        var layers = Package.Layers.Where(world.Files.ContainsKey).ToArray();
+        int index = 0;
+        int side = layers[0] == "Heightmap.png" ? 1081 : 512;
+        TexturePreview window = null;
+        void MoveLayer(int step)
+        {
+            if (index + step < 0 || index + step >= layers.Length) return;
+            index += step;
+            string file = layers[index];
+            string label = file switch
+            {
+                "NaturalResources.png" => "Natural Resources RGB",
+                "FertileLand.png" => "Fertile Land",
+                _ => Path.GetFileNameWithoutExtension(file)
+            };
+            window.BeginImage();
+            Bitmap bitmap = null;
+            try { bitmap = package.PreviewImage(null, true, world.Files[file]); }
+            catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException or
+                IOException or InvalidDataException or NotSupportedException or OverflowException or
+                System.Runtime.InteropServices.ExternalException)
+            { Message("Image preview failed. Try another layer.", true); }
+            catch (OutOfMemoryException) { Message("Insufficient memory. Close the preview.", true); return; }
+            window.Display(bitmap, label, index > 0, index + 1 < layers.Length);
+        }
+        using (window = new TexturePreview(Icon, new Size(side, side), MoveLayer))
+        {
+            MoveLayer(0);
+            window.ShowDialog(this);
+        }
+    }
+
+    private async void ToggleDetails(int position)
     {
         foreach (var item in headings)
             if (position >= item.Start && position <= item.End)
             {
+                if (busy) return;
+                if (item.Key == "txt") { SaveMods(); return; }
+                if (item.Key == "preview") { PreviewWorld(); return; }
+                if (item.Key == "add")
+                {
+                    world.Included.UnionWith(Package.Layers.Where(world.Files.ContainsKey));
+                    Replan(focus: item.Key);
+                    return;
+                }
+                if (item.Key is "terrain" or "read")
+                {
+                    bool terrain = item.Key == "terrain";
+                    var owner = package;
+                    var previous = world;
+                    busy = true;
+                    UpdateCount();
+                    try
+                    {
+                        var next = previous.Copy();
+                        await Task.Run(() =>
+                        {
+                            if (terrain) owner.TerrainFiles(next);
+                            else owner.UsedAssets(next);
+                        });
+                        if (IsDisposed || Disposing || package != owner || owner.world != previous) return;
+                        owner.world = next;
+                        if (world == previous) world = next;
+                        if (!terrain && next.Files.Count != previous.Files.Count && selected.Contains(next.Root))
+                            Replan(focus: item.Key);
+                        else if (details.Visible && world == next) Describe(item.Key);
+                    }
+                    catch (Exception error) when (error.GetBaseException() is OutOfMemoryException || error.HResult == unchecked((int)0x8007000E))
+                    { Message("Insufficient memory. Free memory before retrying.", true); }
+                    finally
+                    {
+                        busy = false;
+                        if (!IsDisposed && !Disposing) UpdateCount();
+                    }
+                    return;
+                }
+                if (item.Key is "mods" or "used")
+                {
+                    toggled.Remove(item.Key == "mods" ? "used" : "mods");
+                    results.Visible = recordedSearch.Visible = !toggled.Contains(item.Key);
+                }
                 if (!toggled.Add(item.Key)) toggled.Remove(item.Key);
                 else if (item.Key == "properties") toggled.RemoveWhere(k => k.StartsWith("properties/", StringComparison.Ordinal));
+                if (results.Visible && item.Key is ("mods" or "used")) FilterLists();
                 Describe(item.Key);
                 return;
             }
@@ -53,12 +207,19 @@ internal sealed partial class CiRPer
     private void Describe(string focus = null)
     {
         SampleButton();
+        bool keep = focus is "terrain" or "read" or "add";
+        int top = keep ? details.GetCharIndexFromPosition(Point.Empty) : 0;
+        int cursor = keep ? details.SelectionStart : 0;
         headings.Clear();
         hasLinks = false;
         var r = CurrentRow;
         if (package == null || r == null)
         {
             detailOwner = null;
+            world = null;
+            mods = null;
+            results.Visible = recordedSearch.Visible = false;
+            results.Nodes.Clear();
             card = null;
             itemText = null;
             details.Text = "No resource selected.";
@@ -68,7 +229,12 @@ internal sealed partial class CiRPer
         {
             toggled.Clear();
             itemText = null;
-            card = package.PropertiesOf(r);
+            results.Visible = recordedSearch.Visible = false;
+            results.Nodes.Clear();
+            recordedSearch.Clear();
+            world = package.WorldOf(r);
+            mods = world == null ? package.ModsOf(r) : world.Mods;
+            card = world?.Card ?? package.PropertiesOf(r);
             detailOwner = r;
         }
         int tableStart = 0, tableEnd = 0, caret = 0, technicalOffset = int.MaxValue;
@@ -171,8 +337,16 @@ internal sealed partial class CiRPer
             bool open = toggled.Contains(key) != key.StartsWith("properties/", StringComparison.Ordinal);
             int start = text.Length;
             if (focus == key) caret = start;
-            Put((nested ? "    " : "") + (open ? "▼  " : "▶  ") + Clean(label) + "\n", nested ? ReaderBlue : Primary, bold);
+            Put((nested ? "    " : "") + (open ? "▼  " : "▶  ") + Clean(label), nested ? ReaderBlue : Primary, bold);
             headings.Add((start, text.Length - 1, key));
+            if (key == "mods")
+            {
+                Put("    ", Primary);
+                int link = text.Length;
+                Put("Export mods to TXT", ReaderBlue, bold);
+                headings.Add((link, text.Length - 1, "txt"));
+            }
+            Put("\n", Primary);
             Put("\n", Primary, gap);
             return open;
         }
@@ -309,7 +483,7 @@ internal sealed partial class CiRPer
         foreach (var message in card.Notices) Notice(message);
         if (r.Protected) Put(r.CanSample ? "Export · Separate sample ZIP only.\n" : "Export unavailable · Uncertain boundaries.\n", Secondary);
         Put("\t\t\n", Headings, rule);
-        if (card.Kind != null && Disclosure("properties", "Properties"))
+        if (world == null && card.Kind != null && Disclosure("properties", "Properties"))
         {
             if (card.Rows.Count == 0) Put("No additional settings were confirmed.\n", Secondary);
             foreach (var group in card.Rows.GroupBy(x => x.Group).OrderBy(g =>
@@ -341,6 +515,54 @@ internal sealed partial class CiRPer
                 text.Append(block);
             }
             package.DescribeItems(card, label => Disclosure("properties/items:" + label, label, true), ShowItem);
+        }
+        if (mods != null)
+        {
+            if (Disclosure("mods", $"Recorded mods ({mods.Count})"))
+                Put("Search below by name or Workshop ID. Export uses the full list.\n", Secondary);
+            Put("Recorded at save time. This list does not prove which mods are required.\n", Secondary);
+            if (mods.Entries.Count != mods.Count) Notice("Part of this list could not be read. Export covers readable entries only. " + mods.Summary);
+            else if (mods.Ids.Length != mods.Count) Put(mods.Summary + " in TXT.\n", Secondary);
+        }
+        else if (r.Type is 100 or 101 or 103)
+        {
+            if (r.ModStart != -1 || r.Warning != null || r.Error != null)
+                Notice("Recorded mods unavailable. The list is incomplete or ambiguous. Try an intact copy.");
+            else Line("Recorded mods", "Not recorded");
+        }
+        if (world != null)
+        {
+            if (world.Source != null)
+            {
+                if (world.Used == null) Disclosure("read", "Read used assets");
+                else if (!world.Read) Notice("Used assets unavailable. No supported section could be read. Try a complete save.");
+                else
+                {
+                    if (world.Names != 0)
+                    {
+                        if (Disclosure("used", $"Used assets ({world.Names}) · {world.Ids} Workshop IDs"))
+                            Put("Search below by name or Workshop ID. Expand a group to see full names.\n", Secondary);
+                    }
+                    else Line("Used assets", world.Missing.Count == 0 ? "0 in supported sections" : "None confirmed yet");
+                    if (world.Missing.Count != 0) Notice("Partial list. Some entries could not be matched or read. Check these groups in the game · " + string.Join(", ", world.Missing));
+                    Put("Only direct uses found in this save. Other assets may still be needed.\n", Secondary);
+                }
+                int available = Package.Layers.Count(world.Files.ContainsKey);
+                if (available < Package.Layers.Length)
+                    Disclosure("terrain", world.Errors.Count == 0 ? "Load terrain & resources" : "Retry missing images");
+                if (world.Errors.Count > 0)
+                    Notice("These images could not be read or created. Retry missing images · " + string.Join(", ", world.Errors.Keys));
+                if (available != 0)
+                {
+                    Put("Preview does not select images. Importing the combined image may change resource placement.\n", Secondary);
+                    Disclosure("preview", $"Preview ({available})");
+                    if (available > world.Included.Count) Disclosure("add", "Add to ZIP");
+                    if (world.Included.Count > 0) Put("Choose individual images in ZIP Contents.\n", Secondary);
+                    if (world.Version < 223) Put("This older save uses water for the shore layer.\n", Secondary);
+                }
+            }
+            if (world.Files.Keys.Any(k => k.EndsWith(".txt", StringComparison.Ordinal)))
+                Put("Select this record for Skyve TXT files. Choose individual lists in ZIP Contents.\n", Secondary);
         }
         string State(Resource item) => plan?.Saved.ContainsKey(item) == true ? "Yes" :
             selected.Contains(item) ? "Input only" : excluded.Contains(item) ? "Excluded" : "No";
@@ -573,8 +795,7 @@ internal sealed partial class CiRPer
         if (fields)
         {
             Section("Stored fields");
-            package.DescribeFields(r, (label, value) => Line(label, value),
-                (index, count) => Disclosure("mods:" + index, $"Recorded mods ({count})", true));
+            package.DescribeFields(r, (label, value) => Line(label, value));
         }
         if (card.AI != null && card.AI != r)
         {
@@ -603,6 +824,9 @@ internal sealed partial class CiRPer
         if (name.Length > 42) Line("Display name", name);
         Line("Original resource name", r.Name);
         Line("Record index", r.Index);
+        if (world?.Version > 0) Line("Simulation version", world.Version);
+        if (world != null)
+            foreach (var error in world.Errors) Line(error.Key, error.Value, true);
         Line("Original object name", record?.Value("name"));
         Line("Kind / layer", r.Kind + " · " + r.Layer);
         if (pe != null && r.Value("scripted") == "True")
@@ -645,8 +869,14 @@ internal sealed partial class CiRPer
                 details.SelectionColor = style.Ink;
                 if (style.Face != null) details.SelectionFont = style.Face;
             }
-            details.Select(caret, 0);
+            if (keep)
+            {
+                details.Select(details.TextLength, 0);
+                details.ScrollToCaret();
+            }
+            details.Select(keep ? Math.Min(top, details.TextLength) : caret, 0);
             details.ScrollToCaret();
+            if (keep) details.Select(Math.Min(cursor, details.TextLength), 0);
         }
     }
 

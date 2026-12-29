@@ -207,7 +207,7 @@ internal sealed partial class CiRPer
             SplitterWidth = 6, SplitterDistance = 900, Panel1MinSize = 350, Panel2MinSize = 320, BackColor = Canvas };
         var options = ExportOptions(split.Panel2);
         var body = new Font(Font.FontFamily, 10);
-        grid.Font = details.Font = body;
+        grid.Font = details.Font = results.Font = recordedSearch.Font = body;
         grid.ColumnHeadersDefaultCellStyle.Font = Font;
         Disposed += (_, _) => body.Dispose();
         BuildGrid();
@@ -235,6 +235,9 @@ internal sealed partial class CiRPer
         review.Dock = DockStyle.Bottom;
         var detailPage = new Panel { Dock = DockStyle.Fill };
         detailPage.Controls.Add(details);
+        detailPage.Controls.Add(recordedSearch);
+        detailPage.Controls.Add(results);
+        recordedSearch.TextChanged += (_, _) => { if (recordedSearch.Visible) FilterLists(); };
         detailPage.Controls.Add(sample);
         details.MouseUp += (_, e) =>
         {
@@ -249,10 +252,15 @@ internal sealed partial class CiRPer
             e.SuppressKeyPress = true;
             ToggleDetails(details.SelectionStart);
         };
-        detailPage.SizeChanged += (_, _) =>
+        void FitDetails(object sender, EventArgs e)
         {
-            sample.Height = Math.Min(256, Math.Max(0, (detailPage.ClientSize.Height - review.Height) / 2));
-        };
+            int height = Math.Max(0, detailPage.ClientSize.Height - review.Height);
+            results.Height = height / 3;
+            if (results.Visible) height -= results.Height + recordedSearch.Height;
+            sample.Height = Math.Min(256, Math.Max(0, height / 2));
+        }
+        detailPage.SizeChanged += FitDetails;
+        results.VisibleChanged += FitDetails;
         sample.Cursor = Cursors.Hand;
         sample.Click += (_, _) => OpenTexture();
         sample.Paint += (_, e) =>
@@ -375,7 +383,7 @@ internal sealed partial class CiRPer
                 choices.Show(all, 0, all.Height);
             else SelectMatches(false);
         };
-        none.Click += (_, _) => { ClearSelection(); RebuildSelection(); ShowImage(picked = null); };
+        none.Click += (_, _) => { ClearSelection(); Replan(focus: world == null ? null : "add"); ShowImage(picked = null); };
         ResumeLayout(true);
         FitColumns();
         UpdateCount();

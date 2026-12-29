@@ -1,0 +1,149 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.IO;
+using System.Text;
+using Fields = System.Collections.Generic.Dictionary<string, (string Wire, object Raw)>;
+
+namespace CrpInspector;
+
+internal sealed partial class Package
+{
+    internal sealed class World
+    {
+        internal readonly AssetCard Card = new();
+        internal Resource Root, Source;
+        internal ModList Mods;
+        internal int Version;
+        internal Dictionary<string, (int Start, int Size)> Sections;
+        internal Dictionary<string, byte[]> Files = new();
+        internal Dictionary<string, string> Errors = new();
+        internal readonly HashSet<string> Included = new();
+        internal ILookup<string, string> Used;
+        internal List<string> Missing;
+        internal int Names, Ids;
+        internal bool Read;
+
+        internal World Copy()
+        {
+            var next = (World)MemberwiseClone();
+            next.Files = new(Files);
+            next.Errors = new(Errors);
+            return next;
+        }
+    }
+
+    internal World world;
+
+    internal sealed class ModList
+    {
+        internal readonly List<(string Name, string Id)> Entries = new();
+        internal string[] Ids;
+        internal byte[] Txt;
+        internal int Count;
+        internal string Summary => $"{Ids.Length} unique Workshop IDs · {Entries.Count - Ids.Length} skipped (missing or repeated ID)" +
+            (Count == Entries.Count ? "" : $" · Partial read, {Count - Entries.Count} unread");
+    }
+
+    private static string WorkshopId(ulong id) =>
+        id is 0 or ulong.MaxValue ? null : id.ToString(CultureInfo.InvariantCulture);
+
+    private static byte[] Skyve(IEnumerable<string> ids) =>
+        Encoding.ASCII.GetBytes(string.Concat(ids.Select(id => id + "\r\n")));
+
+    internal ModList ModsOf(Resource row)
+    {
+        if (row.ModStart < 0 || !row.CanExport || row.Error != null ||
+            row.Type is not (100 or 101 or 103) || row.Value("root") != TypeName(row.Type)) return null;
+        var list = new ModList();
+        var r = new Reader(data, row.Offset + row.ModStart, Math.Min(row.Size - row.ModStart, 16 * 1024 * 1024));
+        try
+        {
+            list.Count = r.Count(0);
+            for (int i = 0; i < list.Count; i++)
+            {
+                string name = r.Str(4096);
+                string id = WorkshopId(unchecked((ulong)r.I64()));
+                if (id == null && name is "0" or "18446744073709551615") name = "";
+                list.Entries.Add((name, id));
+            }
+        }
+        catch (InvalidDataException) { if (list.Count == 0) return null; }
+        list.Ids = list.Entries.Select(e => e.Id).Where(id => id != null).Distinct().ToArray();
+        list.Txt = Skyve(list.Ids);
+        return list;
+    }
+
+    internal bool WorldRoot(Resource row) => row.Type is (100 or 101) && Main.Length > 0 && row.Name == Main &&
+        row.Value("root") == TypeName(row.Type) && row.CanExport && row.Error == null &&
+        !row.Info.ContainsKey("linkIssue") && recordsByName[Main].Count() == 1 && recordsByName[Main].First() == row;
+
+    internal World WorldOf(Resource row)
+    {
+        if (!WorldRoot(row)) return null;
+        if (world != null) return world;
+        var result = new World { Root = row, Mods = ModsOf(row) };
+        var card = result.Card;
+        var fields = new Fields();
+        ReadCard(row, row, fields);
+        string Missing(string key) => fields.ContainsKey(key) ? "Unconfirmed" :
+            row.Warning == null ? "Not recorded" : "Incomplete read";
+        string Value(string key, string wire = "System.String") =>
+            Get(fields, key, wire) is string s && s.Length > 0 ? s : Missing(key);
+        bool map = row.Type == 100;
+        card.Kind = map ? "Map" : "Savegame";
+        card.Title = map && Get(fields, "mapName", "System.String") is string { Length: > 0 } title ? title : row.Name;
+        var show = card.Summary;
+        if (!map) show.Add(("City", Value("cityName")));
+        string date = Value("timeStamp", "System.DateTime");
+        show.Add(("Saved", DateTimeOffset.TryParseExact(date, "o", CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out var stamp) ? stamp.ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture) : date));
+        show.Add(("Environment", Value("environment")));
+        string theme = Value("mapThemeRef");
+        int dot = theme.IndexOf('.');
+        show.Add(("Map theme", dot >= 0 && dot < theme.Length - 1 ? theme.Substring(dot + 1) : theme));
+        if (map)
+        {
+            string Count(string key, string suffix = "") => Get(fields, key, "System.Int32") is int n && n >= 0
+                ? Number(n) + suffix : Missing(key);
+            show.Add(("Buildable land", Count("buildableArea", "%")));
+            double.TryParse(Get(fields, "maxResourceAmount", "System.Single") as string,
+                NumberStyles.Float, CultureInfo.InvariantCulture, out double maximum);
+            foreach (var (label, key) in new[] { ("Oil", "oil"), ("Ore", "ore"), ("Forest", "forest"),
+                ("Fertile land", "fertileLand"), ("Water", "water") })
+            {
+                string field = key + "Amount";
+                if (Get(fields, field, "System.UInt32") is not int n) { show.Add((label, Missing(field))); continue; }
+                if (n == 0) { show.Add((label, "0")); continue; }
+                if (!(maximum > 0) || double.IsInfinity(maximum)) { show.Add((label, "Scale unavailable")); continue; }
+                double percent = unchecked((uint)n) * 100.0 / maximum;
+                show.Add((label, (percent < 0.01 ? "<0.01" : percent.ToString("0.##", CultureInfo.InvariantCulture)) + "% of scale"));
+            }
+            show.Add(("Outside connections", "Incoming / outgoing"));
+            foreach (var (label, key) in new[] { ("Road", "Roads"), ("Train", "TrainTracks"), ("Ship", "ShipPath"), ("Plane", "PlanePath") })
+                show.Add((label, Count("incoming" + key) + " / " + Count("outgoing" + key)));
+        }
+        else
+        {
+            show.Add(("Population", Value("population")));
+            show.Add(("Funds", Value("cash")));
+            show.Add(("Achievements", Get(fields, "achievementsDisabled", "System.Boolean") is int disabled
+                ? disabled == 0 ? "Enabled" : "Disabled" : Missing("achievementsDisabled")));
+            show.Add(("Snapshot", Snapshot() != null ? "Available" :
+                fields.ContainsKey("imageRef") ? "Unavailable" : Missing("imageRef")));
+        }
+
+        if (result.Mods?.Ids.Length > 0) result.Files.Add("Mods.txt", result.Mods.Txt);
+        if (row.Warning == null && CompleteReferences(row) &&
+            Get(fields, "assetRef", "ColossalFramework.Packaging.Package+Asset") is string { Length: 32 } sum)
+        {
+            var matches = recordsBySum[sum];
+            if (matches.Count() == 1 && matches.First() is { Type: 52, Error: null, CanExport: true } source &&
+                source.Value("stored") == sum && recordsByName[source.Name].Count() == 1)
+                result.Source = source;
+        }
+        if (result.Source == null) card.Notices.Add("No confirmed world data. Used assets and terrain are unavailable. Try a complete copy.");
+        return world = result;
+    }
+}

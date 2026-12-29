@@ -90,7 +90,8 @@ internal sealed partial class CiRPer : Form
     private void ShowImage(Resource row)
     {
         if (row?.Protected == true) row = null;
-        var image = row?.Layer == "record" && row.Type == 3 ? package?.TextureImage(row) : row;
+        var image = row?.Layer == "record" && row.Type == 3 ? package?.TextureImage(row) :
+            row?.Type is (100 or 101) && row.Name == package?.Main ? package?.Snapshot() : row;
         if (image?.Layer != "file" || image.Kind is not ("DDS" or "PNG" or "JPEG") ||
             package?.ImageSuffix(image) == null) image = null;
         if (wanted == image) return;
@@ -216,7 +217,7 @@ internal sealed partial class CiRPer : Form
         grid.Invalidate();
     }
 
-    private void Replan(Resource added = null, int? choice = null)
+    private void Replan(Resource added = null, int? choice = null, string focus = null)
     {
         if (package == null) return;
         var previous = plan;
@@ -236,10 +237,10 @@ internal sealed partial class CiRPer : Form
             }
         }
         materialChoice.Visible = plan.Choices != null;
-        UpdateOutputs(added: added);
+        UpdateOutputs(added: added, focus: focus);
     }
 
-    private void UpdateOutputs(string path = null, Resource original = null, Resource added = null)
+    private void UpdateOutputs(string path = null, Resource original = null, Resource added = null, string focus = null)
     {
         bool oneFile = path != null;
         bool png = oneFile && original == null && path.EndsWith(".png", StringComparison.Ordinal);
@@ -279,7 +280,7 @@ internal sealed partial class CiRPer : Form
         }
         if (oneFile && (png || original?.Kind == "DDS")) grid.Invalidate();
         ShowPlan(oneFile && !png);
-        if (details.Visible && (hasLinks || toggled.Contains("technical"))) Describe();
+        if (details.Visible && (focus != null || hasLinks || toggled.Contains("technical"))) Describe(focus);
         if (oneFile) export.Enabled = plan.Count > 0;
         else UpdateCount();
     }

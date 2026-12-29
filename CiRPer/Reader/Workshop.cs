@@ -403,8 +403,15 @@ internal sealed partial class Workshop
                     var main = package.Records.Where(r => r.Name == package.Main).Take(2).ToArray();
                     if (package.Records.Count == 0) file.Review("Empty CRP · no asset records.");
                     else if (package.Main.Length != 0 && main.Length > 1) file.Review("Ambiguous main asset name.");
-                    file.Kind = main.Length == 1 && main[0].IsDescription && main[0].Error == null
-                        ? main[0].Value("assetType") ?? "CRP" : "CRP";
+                    if (main.Length == 1 && package.WorldRoot(main[0]))
+                        file.Kind = main[0].Type == 100 ? "Map" : "Savegame";
+                    else
+                    {
+                        file.Kind = main.Length == 1 && main[0].IsDescription && main[0].Error == null
+                            ? main[0].Value("assetType") ?? "CRP" : "CRP";
+                        if (package.Records.Any(r => r.Type is 100 or 101))
+                            file.Review("World type unclear. Check the main record in Details.");
+                    }
                     file.Note($"CRP v{package.Version} · {package.Name} · {package.Main} · MD5 {package.Matched}/{package.Records.Count}");
                     foreach (string warning in package.Warnings) file.Review(warning);
                     if (package.Rows.Any(r => r.Error != null || r.Info.ContainsKey("scan") || r.Info.ContainsKey("partialPE")))

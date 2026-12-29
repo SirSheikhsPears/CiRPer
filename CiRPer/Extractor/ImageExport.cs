@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Linq;
+using PixelFormats = System.Windows.Media.PixelFormats;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -13,7 +14,8 @@ internal sealed partial class Package
     internal Resource Snapshot()
     {
         var roots = Records.Where(r => r.Name == Main).Take(2).ToArray();
-        if (roots.Length != 1 || roots[0].Type != 103 || !roots[0].IsDescription || !roots[0].CanExport || roots[0].NeedsReview) return null;
+        if (roots.Length != 1 || !roots[0].CanExport || roots[0].NeedsReview ||
+            !(roots[0].Type == 103 && roots[0].IsDescription || WorldRoot(roots[0]))) return null;
         foreach (string key in new[] { "imageRef", "steamPreviewRef" })
         {
             string sum = roots[0].Value(key);
@@ -46,16 +48,74 @@ internal sealed partial class Package
         { return null; }
     }
 
-    // Only the separate viewer requests the original pixels.
-    internal Bitmap PreviewImage(Resource image, bool full)
+    internal static readonly string[] Layers =
     {
-        if (ImageSuffix(image) == null) return null;
+        "Heightmap.png", "NaturalResources.png", "Oil.png", "Ore.png", "Sand.png", "FertileLand.png", "Forest.png", "Shore.png"
+    };
+
+    internal void TerrainFiles(World w)
+    {
+        byte[][] cells = null;
+        for (int i = 0; i < Layers.Length; i++)
+        {
+            string name = Layers[i];
+            if (w.Files.ContainsKey(name)) continue;
+            byte[] bytes;
+            try
+            {
+                if (i == 0) bytes = Heights(Section(w, "TerrainManager"), w.Version);
+                else
+                {
+                    cells ??= Resources(Section(w, "NaturalResourceManager"), w.Version);
+                    bytes = cells[i - 1];
+                }
+            }
+            catch (InvalidDataException e)
+            {
+                if (i == 0) w.Errors[name] = e.Message;
+                else
+                {
+                    foreach (string layer in Layers.Skip(i))
+                        if (!w.Files.ContainsKey(layer)) w.Errors[layer] = e.Message;
+                    break;
+                }
+                continue;
+            }
+
+            try
+            {
+                int side = i == 0 ? 1081 : 512;
+                var format = i == 0 ? PixelFormats.Gray16 : i == 1 ? PixelFormats.Rgb24 : PixelFormats.Gray8;
+                var pixels = Wic.BitmapSource.Create(side, side, 96, 96, format, null, bytes, bytes.Length / side);
+                var encoder = new Wic.PngBitmapEncoder();
+                encoder.Frames.Add(Wic.BitmapFrame.Create(pixels));
+                using var png = new PngBuffer();
+                encoder.Save(png);
+                var image = png.ToArray();
+                if (image.Length < 33 || image[24] != (i == 0 ? 16 : 8) || image[25] != (i == 1 ? 2 : 0))
+                    throw new InvalidDataException("Unexpected PNG format.");
+                w.Files.Add(name, image);
+                w.Errors.Remove(name);
+            }
+            catch (Exception e) when (e is (InvalidDataException or IOException or ArgumentException or FormatException or
+                InvalidOperationException or NotSupportedException or ExternalException or OverflowException) &&
+                e.GetBaseException() is not OutOfMemoryException && e.HResult != unchecked((int)0x8007000E))
+            { w.Errors[name] = "Could not create this image. Retry loading the terrain."; }
+        }
+    }
+
+    // Only the separate viewer requests the original pixels.
+    internal Bitmap PreviewImage(Resource image, bool full, byte[] generated = null)
+    {
+        if (generated == null && ImageSuffix(image) == null) return null;
         int w, h;
         Size original;
         byte[] bgr = null, alpha = null;
         Wic.BitmapSource src = null;
-        using var input = image.Kind == "DDS" ? null : new MemoryStream(data, image.Offset, image.Size, false);
-        if (image.Kind == "DDS")
+        string kind = generated != null ? "PNG" : image.Kind;
+        using var input = generated != null ? new MemoryStream(generated, false) :
+            kind == "DDS" ? null : new MemoryStream(data, image.Offset, image.Size, false);
+        if (kind == "DDS")
         {
             int p = image.Offset, start = 128;
             int block = data[p + 87] == '1' ? 8 : 16;
@@ -79,9 +139,9 @@ internal sealed partial class Package
         }
         else
         {
-            if (image.Kind is not ("PNG" or "JPEG") || image.Size > 32 * 1024 * 1024) return null;
+            if (kind is not ("PNG" or "JPEG") || input.Length > 32 * 1024 * 1024) return null;
             const Wic.BitmapCreateOptions flags = Wic.BitmapCreateOptions.IgnoreColorProfile;
-            Wic.BitmapDecoder decoder = image.Kind == "PNG"
+            Wic.BitmapDecoder decoder = kind == "PNG"
                 ? new Wic.PngBitmapDecoder(input, flags, Wic.BitmapCacheOption.None)
                 : new Wic.JpegBitmapDecoder(input, flags, Wic.BitmapCacheOption.None);
             src = decoder.Frames[0];

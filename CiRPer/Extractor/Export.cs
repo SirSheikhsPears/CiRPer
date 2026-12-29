@@ -140,6 +140,7 @@ internal sealed partial class Package
             bool materialSelected = false;
             foreach (var row in Originals)
             {
+                if (package.WorldOf(row) != null) continue;
                 if (maps && row.Type == 2) materialSelected = true;
                 if (maps && row.Kind == "DDS" && row.Layer == "file" && manual.Contains(row))
                     (loose ??= new HashSet<Resource>()).Add(row);
@@ -150,6 +151,17 @@ internal sealed partial class Package
                     : Path.GetFileNameWithoutExtension(Paths[row]) + (role == "unspecified" ? "" : "_" + role) + ".json";
                 string path = "derived/" + name;
                 Derived.Add((row, path, role, row.Type == 4 ? $"obj:{row.Index}" : path));
+            }
+            if (package.world is World world)
+            {
+                foreach (string file in world.Files.Keys)
+                {
+                    if (file.EndsWith(".txt", StringComparison.Ordinal) ? !Paths.ContainsKey(world.Root) :
+                        !world.Included.Contains(file)) continue;
+                    Guide = "README.txt";
+                    string output = "derived/world/" + file;
+                    Derived.Add((world.Root, output, file, output));
+                }
             }
             var last = previous?.PausedChoice;
             if (choice is int index && previous?.Choices != null)
@@ -213,7 +225,8 @@ internal sealed partial class Package
             }
             else Remember(key);
             SetOutput(original, path, omit);
-            if (original != null || !path.EndsWith(".png", StringComparison.Ordinal)) return;
+            if (original != null || !path.EndsWith(".png", StringComparison.Ordinal) ||
+                path.StartsWith("derived/world/", StringComparison.Ordinal)) return;
             if (!omit) Gaps.Remove((null, path));
             else
             {
@@ -278,6 +291,32 @@ internal sealed partial class Package
         using var writer = new StreamWriter(zip.CreateEntry(plan.Guide).Open(), new UTF8Encoding(false, true));
         writer.WriteLine($"CiRPer  |  {Label(Name)}  |  {Label(Main)}");
         writer.WriteLine("Included BIN files contain the original records. Unchecked inputs are not written.");
+        if (plan.Derived.Any(d => d.Row.Type is 100 or 101))
+        {
+            foreach (var result in conversions.Where(c => c.Row.Type is 100 or 101))
+            {
+                string file = result.Result;
+                if (file.StartsWith("skipped.", StringComparison.Ordinal)) continue;
+                string use = Path.GetFileName(file) switch
+                {
+                    "Heightmap.png" => "Save-time terrain. Preserve 1081 x 1081 and 16-bit grayscale. Check orientation in Map Editor.",
+                    "NaturalResources.png" => "Filtered game RGB for reference. Shore affects blue. Not a lossless import map.",
+                    "Shore.png" when world.Version < 223 => "Unfiltered shore mask reconstructed from water.",
+                    "Shore.png" => "Shore at save time. Water affects this mask. Keep it separate from forest.",
+                    "FertileLand.png" => "Unfiltered fertility mask. Zero in forest cells by game rule.",
+                    _ when file.EndsWith(".txt", StringComparison.Ordinal) =>
+                        "Skyve CS1 > Import From Text. " +
+                        (file.EndsWith("/Assets.txt", StringComparison.Ordinal) ? "" :
+                            "Mods recorded when saved, not proven requirements. " + world.Mods.Summary + ". ") +
+                        (file.EndsWith("/Mods.txt", StringComparison.Ordinal) ? "" :
+                            "Direct asset uses only. Indirect or mod data may be missing. " +
+                            (world.Missing.Count == 0 ? "" : "Incomplete · " + string.Join(", ", world.Missing))),
+                    _ => "Unfiltered 8-bit resource mask for editing."
+                };
+                writer.WriteLine($"{file} | {use}");
+            }
+            if (!chosen.Any(row => row.Type is 2 or 4) && plan.Maps.Count == 0) return;
+        }
         writer.WriteLine("Open any listed OBJ in your 3D editor. Assign the textures below to each material manually.");
         writer.WriteLine("OBJ omits vertex colors and tangents. See manifest.json for face counts and channel omissions. Material JSON lists shader settings and texture references.");
         writer.WriteLine("See manifest.json for the complete list of exported DDS links.");
@@ -389,6 +428,15 @@ internal sealed partial class Package
             origin = Origin.Owner.Title, relativePath = Origin.Name, entryId = Origin.Id, archiveSha256 = Origin.Owner.ArchiveHash,
             planned = plan.Count, written = plan.Count - skipped,
             guide = plan.Guide, manifest = ZipPlan.ManifestName, ddsContext = plan.Context }));
+        if (world != null && (world.Included.Count != 0 || plan.Paths.ContainsKey(world.Root)))
+        {
+            writer.Write(",\n\"world\":");
+            writer.Write(json.Serialize(new { metadata = world.Root.Index, metadataSha256 = world.Root.Sha256,
+                simulationRecord = world.Source?.Index, recordedMods = world.Mods?.Summary,
+                usedAssets = world.Used == null ? "Not read" : !world.Read ? "Unavailable" :
+                    world.Missing.Count > 0 ? "Partial" : "Direct references in supported sections",
+                incomplete = world.Missing, imageErrors = world.Errors }));
+        }
         writer.Write(",\n\"uncheckedFiles\":[");
         bool comma = false;
         foreach (string name in plan.Omitted)
@@ -564,20 +612,33 @@ internal sealed partial class Package
                     foreach (var (row, outputName, role, _) in plan.Derived)
                     {
                         if (plan.Omitted.Contains(outputName)) continue;
-                        paths.TryGetValue(row, out string original);
+                        bool recorded = row.Type is 100 or 101;
+                        bool imageOutput = recorded && role.EndsWith(".png", StringComparison.Ordinal);
+                        var inputRow = recorded && role != "Mods.txt" ? world.Source : row;
+                        paths.TryGetValue(inputRow, out string original);
                         string extension = null, reason = limit;
                         object geometry = null;
-                        var bytes = remaining == 0 ? null : Reconstruct(row, out extension, out reason, out geometry);
+                        var bytes = recorded ? world.Files[role] :
+                            remaining == 0 ? null : Reconstruct(row, out extension, out reason, out geometry);
                         if (bytes == null || bytes.Length > remaining)
                         {
                             skipped++;
                             if (bytes != null) reason = limit;
                             conversions.Add((row, "skipped. " + reason, null));
-                            derived.Add(new { original, row.Index, sourceSha256 = row.Sha256, planned = outputName, skipped = reason });
+                            derived.Add(new { original, inputRow.Index, sourceSha256 = inputRow.Sha256, planned = outputName, skipped = reason });
                             continue;
                         }
                         Write(outputName, bytes, bytes.Length);
                         conversions.Add((row, outputName, null));
+                        if (recorded)
+                        {
+                            derived.Add(new { original, metadata = row.Index, inputRow.Index, inputRow.Offset, inputRow.Size,
+                                sourceSha256 = inputRow.Sha256, simulationVersion = inputRow != row ? (int?)world.Version : null,
+                                output = outputName, length = bytes.Length, sha256 = Hex(hash.ComputeHash(bytes)),
+                                operation = imageOutput ? "Saved simulation layer" : role == "Mods.txt" ?
+                                    "Recorded mods" : role == "Assets.txt" ? "Used assets" : "Recorded mods and used assets" });
+                            continue;
+                        }
                         derived.Add(new { original, row.Index, row.Offset, row.Size, sourceSha256 = row.Sha256,
                             output = outputName, length = bytes.Length, sha256 = Hex(hash.ComputeHash(bytes)), role, geometry,
                             operation = extension == ".obj"
