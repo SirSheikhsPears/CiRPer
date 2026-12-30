@@ -15,7 +15,9 @@ internal sealed class Resource
     public Dictionary<string, object> Info = new();
     public PeImage PE;
     internal int Type = -1;
-    internal int ModStart = -1;
+    internal List<(int Field, int Start, int Size)> ModFields;
+    internal int PixelWidth, PixelHeight;
+    internal bool HasAlpha;
     internal int SourceCount;
     internal int? SourceTriangles;
     internal Resource Prefab;

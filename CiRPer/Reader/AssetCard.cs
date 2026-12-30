@@ -66,7 +66,7 @@ internal sealed partial class Package
         return wire switch
         {
             "System.Boolean" => n == 0 ? "No" : "Yes",
-            "System.Int32" or "System.Byte" => Number(n),
+            "System.Int32" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" => Number(n),
             "System.UInt32" => unchecked((uint)n).ToString("N0", CultureInfo.InvariantCulture).Replace(',', ' '),
             "UnityEngine.Texture2D" => n > 0 ? "Included" : null,
             "UnityEngine.Color32" => $"Red {n & 255}, green {n >> 8 & 255}, blue {n >> 16 & 255}, alpha {n >> 24 & 255}",
@@ -120,7 +120,15 @@ internal sealed partial class Package
             if (literal == null)
             {
                 var value = new Reader(data, record.Offset + start, size);
-                if (type == "System.Single") raw = Real(value);
+                bool metadata = owner.EndsWith("MetaData", StringComparison.Ordinal) && record.Type != 103;
+                if (metadata && type == "System.Int64") raw = value.I64().ToString(CultureInfo.InvariantCulture);
+                else if (metadata && type == "System.UInt64") raw = unchecked((ulong)value.I64()).ToString(CultureInfo.InvariantCulture);
+                else if (type == "System.Single") raw = Real(value);
+                else if (metadata && type is "UnityEngine.Color" or "UnityEngine.Vector4" or "UnityEngine.Vector2")
+                {
+                    var parts = Enumerable.Range(0, size / 4).Select(_ => Real(value)).ToArray();
+                    if (parts.All(x => x != null)) raw = string.Join(", ", parts);
+                }
                 else if (type == "UnityEngine.Vector3") raw = Position(value);
                 else if (type == "ParadeGroupInfo+Vehicle") raw = "Recorded";
                 else if (full && type == "System.String[]") raw = value;
@@ -134,6 +142,9 @@ internal sealed partial class Package
                         names.Count == 0 ? null : string.Join(", ", names) + (count > 16 ? " …" : "");
                 }
                 else if (type is "System.Boolean" or "System.Byte") raw = (int)value.U8();
+                else if (type == "System.SByte") raw = (int)unchecked((sbyte)value.U8());
+                else if (type == "System.Int16") raw = (int)unchecked((short)value.U16());
+                else if (type == "System.UInt16") raw = (int)value.U16();
                 else if (size == 4 || type.EndsWith("[]", StringComparison.Ordinal) || type == "UnityEngine.Texture2D")
                     raw = value.I32();
             }
@@ -250,6 +261,38 @@ internal sealed partial class Package
             yield return (group, label, reader.Str(4096), source);
     }
 
+    private static void MetadataRows(AssetCard card, Resource row, Fields fields)
+    {
+        const string group = "Recorded settings";
+        if (row.Warning != null) card.Notices.Add("Only complete metadata fields are shown.");
+        if (fields.Values.Any(f => f.Wire == null)) card.Notices.Add("Repeated fields are omitted from Properties.");
+        bool worldMetadata = row.Type is 100 or 101;
+        if (worldMetadata)
+        {
+            string assets = Get(fields, "assets", "ModInfo[]") is int count ? Number(count) + (count == 1 ? " entry" : " entries") :
+                fields.ContainsKey("assets") ? "Unconfirmed field" : row.Warning != null ? "Incomplete read" : "Not recorded";
+            card.Rows.Add((group, "Recorded assets (metadata)", assets, group));
+        }
+        foreach (var pair in fields)
+        {
+            var (wire, value) = pair.Value;
+            if (value == null || pair.Key == "mods" && row.ModFields != null || worldMetadata && pair.Key == "assets") continue;
+            string label = Words(pair.Key.StartsWith("m_", StringComparison.Ordinal) ? pair.Key.Substring(2) : pair.Key).Trim();
+            if (label.Length == 0) continue;
+            label = char.ToUpperInvariant(label[0]) + label.Substring(1);
+            if (value is Reader list)
+            {
+                card.Report = card.Report.Concat(Strings(list, group, label, group));
+                continue;
+            }
+            string shown = wire == "ColossalFramework.Packaging.Package+Asset" && card.Report == null ?
+                (value is "" ? "Not assigned" : "Reference recorded") :
+                value is "" ? "Empty" : value is string s && wire != "System.String" ? s : Display(wire, value, card.Report != null);
+            if (shown != null) card.Rows.Add((group, label, shown, group));
+        }
+        if (card.Rows.Count == 0 && card.Report == null) card.Notices.Add("No supported settings could be read from this metadata.");
+    }
+
     private IEnumerable<Resource> VehicleCandidates(int? exclude = null) => Rows.Where(x =>
         x.Kind == "COMPONENT" && x.Name == "VehicleInfo" && x.Index != exclude &&
         !x.Info.ContainsKey("assetLinksPartial") && x.Info.ContainsKey("assetLinks"));
@@ -266,6 +309,29 @@ internal sealed partial class Package
         bool component = row.Kind == "COMPONENT" || interrupted;
         bool directAI = component && row.Name.EndsWith("AI", StringComparison.Ordinal);
         string root = record.Value("root");
+        if (row == record && row.Type != 103 && TypeName(row.Type).EndsWith("MetaData", StringComparison.Ordinal))
+        {
+            card.Kind = Words(TypeName(row.Type).Replace("MetaData", ""));
+            card.Title = Name(record.Value("name")) ?? Name(record.Name);
+            if (root != TypeName(row.Type) || !record.CanExport || record.Error != null || record.Info.ContainsKey("linkIssue"))
+            {
+                card.Notices.Add("Metadata could not be verified. Properties are unavailable.");
+                return card;
+            }
+            var values = new Fields();
+            ReadCard(record, record, values, full: full);
+            MetadataRows(card, record, values);
+            if (row == world?.Root)
+            {
+                card.Kind = world.Card.Kind;
+                card.Title = world.Card.Title;
+                card.Summary.AddRange(world.Card.Summary);
+                card.Notices.AddRange(world.Card.Notices.Except(card.Notices).ToArray());
+            }
+            else card.Summary.AddRange(card.Rows.Take(5).Select(x => (x.Label, x.Value)));
+            return card;
+        }
+        if (row == record && row.Type == 104) card.Notices.Add("Color correction settings are unavailable for this layout.");
         if (root == "AssetDataWrapper+UserAssetData")
         {
             card.Data = record;
@@ -564,6 +630,9 @@ internal sealed partial class Package
         }
         if (description)
         {
+            foreach (var entry in meta)
+                if (entry.Value.Wire is "System.SByte" or "System.Int16" or "System.UInt16")
+                    Add(desc, Words(entry.Key), Display(entry.Value.Wire, entry.Value.Raw, full));
             if (Get(meta, "type", "CustomAssetMetaData+Type") is int && record.Info.TryGetValue("assetType", out var savedType))
                 Add(desc, "Asset type", savedType is string savedName && CompleteReferences(record) ? Words(savedName) : "Unconfirmed type");
             if (Get(meta, "timeStamp", "System.DateTime") is string savedAt)

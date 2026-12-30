@@ -28,6 +28,7 @@ internal sealed partial class Package
     {
         if (!ReadSections(w)) return;
         w.Missing = new();
+        w.Problems = new();
         var seen = new HashSet<string>();
         var entries = new List<(string Name, string Group)>();
         void Collect(string category, int[] flags, int[] indices, string[] names, int offset = 0)
@@ -52,7 +53,11 @@ internal sealed partial class Package
                 entries.Add((name, id ?? (dot >= 0 || name.EndsWith("_Data", StringComparison.Ordinal)
                     ? "Local / no Workshop ID" : "Built-in names / origin unverified")));
             }
-            if (incomplete) w.Missing.Add(category + " (missing names)");
+            if (incomplete)
+            {
+                w.Missing.Add(category + " (missing names)");
+                w.Problems.Add((category, "Some active definitions have missing or invalid name references."));
+            }
             w.Read = true;
         }
 
@@ -72,16 +77,18 @@ internal sealed partial class Package
                         break;
                 }
             }
-            catch (InvalidDataException)
+            catch (InvalidDataException error)
             {
-                w.Missing.Add(part switch
+                string category = part switch
                 {
                     "Net" => "Nodes, segments or attachments",
                     "Vehicle" => "Moving and parked vehicles",
                     "Citizen" => "Citizens and animals",
                     "MoreTrees" => "Additional trees",
                     _ => part + "s"
-                });
+                };
+                w.Missing.Add(category);
+                w.Problems.Add((category, error.Message));
             }
         }
         w.Used = entries.ToLookup(e => e.Group, e => e.Name);
@@ -90,7 +97,8 @@ internal sealed partial class Package
         w.Ids = ids.Length;
         if (!w.Read) return;
         if (ids.Length > 0) w.Files.Add(Lists[1], Skyve(ids));
-        if (w.Mods != null && (ids.Length > 0 || w.Mods.Ids.Length > 0 && w.Missing.Count == 0))
+        if (w.Mods != null && (w.Mods.Count == 0 || w.Mods.Entries.Count > 0) &&
+            (ids.Length > 0 || w.Mods.Ids.Length > 0 && w.Missing.Count == 0))
             w.Files.Add(Lists[2], Skyve(w.Mods.Ids.Union(ids)));
     }
 

@@ -103,11 +103,11 @@ internal sealed class TexturePreview : Form
         previous.Enabled = canGoBack;
         next.Enabled = canGoForward;
         if (image == null) percent.Text = "Unavailable";
-        else if (image.Size != resolution && (!sameMap || resolution.IsEmpty))
+        else if (image.Size != resolution)
         {
+            if (sameMap && !resolution.IsEmpty) zoom *= (float)resolution.Width / image.Width;
+            else { zoom = 0; pan = PointF.Empty; }
             resolution = image.Size;
-            zoom = 0;
-            pan = PointF.Empty;
         }
         Invalidate();
     }

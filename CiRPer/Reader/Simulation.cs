@@ -166,7 +166,13 @@ internal sealed partial class Package
                 for (int j = 1; j + 1 < chain.Length; j++)
                 {
                     string prior = chain[j - 1], key = chain[j], next = chain[j + 1];
-                    if (!managers.TryGetValue(key + suffix, out int i) || i <= 0 ||
+                    if (!managers.TryGetValue(key + suffix, out int i))
+                    {
+                        if (!managers.Keys.Any(k => k.StartsWith(key + "+Data,", StringComparison.Ordinal)))
+                            w.Sections[key] = (-1, 0);
+                        continue;
+                    }
+                    if (i <= 0 ||
                         !managers.TryGetValue(prior + suffix, out int left) || left != i - 1 ||
                         !managers.TryGetValue(next + suffix, out int right) || right != i + 1) continue;
                     int before = tags[prior], start = tags[key], end = tags[next];
@@ -192,6 +198,7 @@ internal sealed partial class Package
     private Reader Section(World w, string name)
     {
         if (!w.Sections.TryGetValue(name, out var span) && name == "MoreTrees") return null;
+        if (span.Start == -1) throw new InvalidDataException("Section absent from the manager list.");
         if (span.Size == 0) throw new InvalidDataException("Unconfirmed simulation section: " + name);
         return new Reader(data, span.Start, span.Size);
     }

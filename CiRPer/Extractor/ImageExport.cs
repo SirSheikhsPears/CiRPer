@@ -148,7 +148,7 @@ internal sealed partial class Package
             }
             int step = 1;
             while (!full && (w > 512 * step || h > 256 * step)) step *= 2;
-            bgr = DecodeMip(image, w, h, block == 16 || (data[p + 80] & 1) != 0, out alpha, start, step);
+            bgr = DecodeMip(image, w, h, image.HasAlpha, out alpha, start, step);
             w = (w + step - 1) / step;
             h = (h + step - 1) / step;
         }
@@ -207,7 +207,60 @@ internal sealed partial class Package
         width is > 0 and <= 8192 && height is > 0 and <= 8192 && (long)width * height <= 16777216
             ? width * height : 0;
 
-    // Preview also accepts complete DXT3 blocks. Map export still admits only DXT1 / DXT5.
+    internal static bool ImageError(Exception e) => e is ArgumentException or FormatException or InvalidOperationException or
+        IOException or InvalidDataException or NotSupportedException or ExternalException or OverflowException;
+
+    private string ImageIssue(Resource image)
+    {
+        if (!image.CanExport || image.Protected) return "Protected range. Conversion blocked.";
+        if (ImageSuffix(image) == null) return "Incomplete, unverified or BIN only. No PNG generated.";
+        if (image.Kind is not ("DDS" or "PNG" or "JPEG")) return "No decoder for " + image.Kind + ".";
+        if (image.Kind != "DDS" && image.Size > 32 * 1024 * 1024) return "Encoded image exceeds 32 MiB.";
+        return MapPixels(image.PixelWidth, image.PixelHeight) == 0 ? "Image exceeds 8192 per axis or 16777216 pixels." : null;
+    }
+
+    private byte[] ReadMap(Resource image, bool readAlpha, out byte[] alpha)
+    {
+        if (ImageIssue(image) is string issue) throw new InvalidDataException(issue);
+        int w = image.PixelWidth, h = image.PixelHeight;
+        if (image.Kind == "DDS") return DecodeMip(image, w, h, readAlpha, out alpha);
+        using var bitmap = PreviewImage(image, true);
+        if (bitmap == null || bitmap.Width != w || bitmap.Height != h)
+            throw new InvalidDataException("Image dimensions could not be verified.");
+        var pixels = new byte[3 * w * h];
+        alpha = readAlpha ? new byte[w * h] : null;
+        var bits = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, bitmap.PixelFormat);
+        try
+        {
+            var row = new byte[4 * w];
+            for (int y = 0; y < h; y++)
+            {
+                Marshal.Copy(IntPtr.Add(bits.Scan0, y * bits.Stride), row, 0, row.Length);
+                for (int x = 0; x < w; x++)
+                {
+                    int i = y * w + x;
+                    for (int c = 0; c < 3; c++) pixels[i * 3 + c] = row[x * 4 + c];
+                    if (readAlpha) alpha[i] = row[x * 4 + 3];
+                }
+            }
+        }
+        finally { bitmap.UnlockBits(bits); }
+        return pixels;
+    }
+
+    internal Bitmap PreviewOutput(ZipPlan plan, string path)
+    {
+        if (path.StartsWith("resources/", StringComparison.Ordinal))
+            return PreviewImage(plan.Paths.First(p => p.Value == path).Key, true);
+        if (path.StartsWith(WorldPath, StringComparison.Ordinal))
+            return PreviewImage(null, true, world.Files[plan.Derived.First(d => d.Name == path).Role]);
+        var m = plan.Maps.First(x => x.Name == path);
+        if (m.Channel == '*') return PreviewImage(m.Image, true);
+        bool tree = m.Property == "_XYCAMap";
+        var pixels = ReadMap(m.Image, tree && m.Channel == 'a', out var alpha);
+        return MapBitmap(pixels, alpha, m.Image.PixelWidth, m.Image.PixelHeight, m.Channel, tree, m.FromXY);
+    }
+
     private byte[] DecodeMip(Resource image, int width, int height, bool readAlpha, out byte[] alpha,
         int start = 128, int step = 1)
     {
@@ -296,10 +349,17 @@ internal sealed partial class Package
         }
     }
 
-    private static int EncodeMap(byte[] bgr, byte[] alpha, int width, int height, char channel,
-        bool treeMask, bool calculateZ, PngBuffer output)
+    private static Bitmap MapBitmap(byte[] bgr, byte[] alpha, int width, int height, char channel,
+        bool treeMask, bool calculateZ)
     {
-        using var bitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+        var bitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb) { Tag = new Size(width, height) };
+        try { FillMap(bitmap, bgr, alpha, width, height, channel, treeMask, calculateZ); return bitmap; }
+        catch { bitmap.Dispose(); throw; }
+    }
+
+    private static void FillMap(Bitmap bitmap, byte[] bgr, byte[] alpha, int width, int height, char channel,
+        bool treeMask, bool calculateZ)
+    {
         var bits = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, bitmap.PixelFormat);
         try
         {
@@ -340,12 +400,25 @@ internal sealed partial class Package
             }
         }
         finally { bitmap.UnlockBits(bits); }
+    }
 
+    private int EncodeMap(Resource image, byte[] bgr, byte[] alpha, char channel,
+        bool treeMask, bool calculateZ, PngBuffer output)
+    {
         output.SetLength(0);
+        bool full = channel == '*';
+        using var bitmap = full ? PreviewImage(image, true) :
+            MapBitmap(bgr, alpha, image.PixelWidth, image.PixelHeight, channel, treeMask, calculateZ);
+        if (bitmap == null) throw new InvalidDataException("Image decoding failed.");
+        if (full && image.Kind == "PNG")
+        {
+            output.Write(data, image.Offset, image.Size);
+            return image.Size;
+        }
         bitmap.Save(output, ImageFormat.Png);
         byte[] png = output.GetBuffer();
         int n = (int)output.Length;
-        if (n < 45 || png[24] != 8 || png[25] != 2 || BitConverter.ToUInt32(png, n - 8) != 0x444E4549)
+        if (n < 45 || png[24] != 8 || png[25] != (full ? 6 : 2) || BitConverter.ToUInt32(png, n - 8) != 0x444E4549)
             throw new InvalidDataException("Incomplete PNG or unexpected pixel format.");
         return n;
     }
@@ -407,6 +480,9 @@ internal sealed partial class Package
                 w = Math.Max(1, w / 2);
                 h = Math.Max(1, h / 2);
             }
+            r.PixelWidth = LE32(16);
+            r.PixelHeight = LE32(12);
+            r.HasAlpha = block == 16 || (LE32(80) & 1) != 0;
             format = $"DDS {Latin1.GetString(data, r.Offset + 84, 4)} · {LE32(16)} × {LE32(12)}";
             return bytes == n;
         }
@@ -432,6 +508,9 @@ internal sealed partial class Package
                 if (type == 0x49454E44) // IEND
                 {
                     if (compressed < 8 || len != 0 || frames != declaredFrames) return false;
+                    r.PixelWidth = BE32(16);
+                    r.PixelHeight = BE32(20);
+                    r.HasAlpha = color is 4 or 6 || (seen & 0x400) != 0;
                     pngEnd = r.Offset + crcAt + 4;
                     return pngEnd == r.End;
                 }
@@ -532,6 +611,8 @@ internal sealed partial class Package
                 if (marker is 0xC0 or 0xC1 or 0xC2)
                 {
                     if (frame != 0 || len < 11 || BE16(p + 3) == 0 || BE16(p + 5) == 0) return false;
+                    r.PixelWidth = BE16(p + 5);
+                    r.PixelHeight = BE16(p + 3);
                     format = $"JPEG · {BE16(p + 5)} × {BE16(p + 3)}";
                     frame = marker;
                     precision = B(q);

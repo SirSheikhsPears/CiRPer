@@ -22,13 +22,13 @@ internal sealed partial class CiRPer
             Color ink = Enabled ? Primary : Color.FromArgb(149, 156, 159);
             if (filled)
             {
-                using var brush = new SolidBrush(Enabled ? ReaderBlue : Color.FromArgb(79, 79, 150));
+                using var brush = new SolidBrush(Round ? Color.FromArgb(128, 128, 255) : Enabled ? ReaderBlue : Color.FromArgb(79, 79, 150));
                 if (Round) { g.SmoothingMode = SmoothingMode.AntiAlias; g.FillEllipse(brush, box); }
                 else g.FillRectangle(brush, box);
             }
             else
             {
-                using var pen = new Pen(Enabled ? ZipMuted : Color.FromArgb(100, 107, 112), 1.5f * scale);
+                using var pen = new Pen(Round ? Color.FromArgb(128, 128, 255) : Enabled ? ZipMuted : Color.FromArgb(100, 107, 112), 1.5f * scale);
                 if (Round) { g.SmoothingMode = SmoothingMode.AntiAlias; g.DrawEllipse(pen, box); }
                 else g.DrawRectangle(pen, box);
             }

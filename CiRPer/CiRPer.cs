@@ -51,7 +51,11 @@ internal sealed partial class CiRPer : Form
     private Resource detailOwner;
     private readonly HashSet<string> uncheckedFiles = new();
     private readonly HashSet<Resource> dismissed = new();
-    private readonly HashSet<int> markedDds = new(), markedPng = new();
+    private readonly HashSet<Resource> markedDds = new(), markedPng = new(), visibleImages = new();
+    private string[] gallery;
+    private string pendingOutput;
+    private int outputIndex;
+    private bool terrainFrame;
     private TexturePreview viewer;
     private Resource pending;
     private int imageIndex;
@@ -90,7 +94,7 @@ internal sealed partial class CiRPer : Form
     private void ShowImage(Resource row)
     {
         if (row?.Protected == true) row = null;
-        var image = row?.Layer == "record" && row.Type == 3 ? package?.TextureImage(row) :
+        var image = row?.Layer == "record" && (row.Type == 3 || row.Value("root") == "ColossalFramework.UI.UITextureAtlas") ? package?.TextureImage(row) :
             row?.Type is (100 or 101) && row.Name == package?.Main ? package?.Snapshot() : row;
         if (image?.Layer != "terrain" && (image?.Layer != "file" || image.Kind is not ("DDS" or "PNG" or "JPEG") ||
             package?.ImageSuffix(image) == null)) image = null;
@@ -109,25 +113,35 @@ internal sealed partial class CiRPer : Form
         decoding = true;
         try
         {
-            while (pending != null || (wanted != null && thumbnail == null))
+            while (pendingOutput != null || pending != null || (wanted != null && thumbnail == null))
             {
-                var window = pending == null ? null : viewer;
+                string output = pendingOutput;
+                var snapshot = plan;
+                var window = pending == null && output == null ? null : viewer;
                 var request = pending ?? wanted;
                 var source = package;
                 Bitmap result = null;
-                var png = request.Layer == "terrain" ? source.world.Files[request.Name] : null;
-                try { result = await Task.Run(() => source.PreviewImage(request, window != null, png)); }
-                catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException or
-                    System.IO.IOException or System.IO.InvalidDataException or NotSupportedException or
-                    ExternalException or OverflowException or OutOfMemoryException) { }
+                var png = output == null && request.Layer == "terrain" ? source.world.Files[request.Name] : null;
+                try { result = await Task.Run(() => output == null ? source.PreviewImage(request, window != null, png) :
+                    source.PreviewOutput(snapshot, output)); }
+                catch (Exception e) when (Package.ImageError(e) || e is OutOfMemoryException) { }
                 if (IsDisposed || Disposing || source != package ||
-                    (window != null ? window != viewer || request != pending : request != wanted))
+                    (output != null ? window != viewer || output != pendingOutput || snapshot != plan :
+                    window != null ? window != viewer || request != pending : request != wanted))
                 {
                     result?.Dispose();
                     if (IsDisposed || Disposing) return;
                     continue;
                 }
-                if (window != null)
+                if (output != null)
+                {
+                    pendingOutput = null;
+                    bool terrain = output.StartsWith(Package.WorldPath, StringComparison.Ordinal);
+                    window.Display(result, output, outputIndex > 0, outputIndex + 1 < gallery.Length,
+                        terrain && terrainFrame);
+                    if (result != null) terrainFrame = terrain;
+                }
+                else if (window != null)
                 {
                     pending = null;
                     window.Display(result, Clean(source.DisplayName(request)), AdjacentTexture(-1) != null,
@@ -149,10 +163,23 @@ internal sealed partial class CiRPer : Form
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
-    private void OpenTexture()
+    private void MoveOutput(int step)
     {
-        if (thumbnail == null || busy) return;
-        if (wanted.Layer == "terrain") { PreviewWorld(wanted.Name); return; }
+        if (outputIndex + step < 0 || outputIndex + step >= gallery.Length) return;
+        outputIndex += step;
+        pendingOutput = gallery[outputIndex];
+        viewer.BeginImage();
+        DecodePreview();
+    }
+
+    private void OpenTexture(string[] outputs = null, int index = 0)
+    {
+        if (busy || outputs == null && thumbnail == null) return;
+        if (outputs == null && wanted.Layer == "terrain") { PreviewWorld(wanted.Name); return; }
+        if (gallery != null || outputs != null) viewer?.Close();
+        gallery = outputs;
+        terrainFrame = false;
+        outputIndex = index;
         if (viewer == null)
         {
             // The main form is system-aware. Use physical pixels only for the viewer.
@@ -161,8 +188,9 @@ internal sealed partial class CiRPer : Form
                 SetThreadDpiAwarenessContext(new IntPtr(build >= 15063 ? -4 : -3));
             try
             {
-                viewer = new TexturePreview(Icon, (Size)thumbnail.Tag, step => RequestTexture(AdjacentTexture(step)));
-                viewer.Disposed += (_, _) => { viewer = null; pending = null; };
+                viewer = new TexturePreview(Icon, gallery == null ? (Size)thumbnail.Tag : new Size(1, 1),
+                    step => { if (gallery != null) MoveOutput(step); else RequestTexture(AdjacentTexture(step)); });
+                viewer.Disposed += (_, _) => { viewer = null; pending = null; gallery = null; pendingOutput = null; };
                 viewer.Show();
             }
             finally
@@ -172,7 +200,8 @@ internal sealed partial class CiRPer : Form
         }
         if (viewer.WindowState == FormWindowState.Minimized) viewer.WindowState = FormWindowState.Normal;
         viewer.Activate();
-        RequestTexture(wanted);
+        if (gallery != null) MoveOutput(0);
+        else RequestTexture(wanted);
     }
 
     private void RequestTexture(Resource row)
@@ -213,8 +242,11 @@ internal sealed partial class CiRPer : Form
         materialChoice.Enabled = zip.Enabled = !folder.Visible && !busy;
         export.Enabled = plan?.Count > 0 && !busy;
         int hidden = selected.Count == 0 ? 0 : selected.Count - shown.Count(selected.Contains);
+        int terrain = package?.world?.Included.Count(UsesLayer) ?? 0;
+        if (terrain > 0) terrain -= shown.Count(r => r.Layer == "terrain" && UsesLayer(r.Name));
         counter.Text = $"Results  {matches.Count:N0}     Inputs  {selected.Count:N0}" +
             (hidden == 0 ? "" : $"  ({hidden:N0} hidden)") +
+            (terrain > 0 ? $"  ({terrain} terrain PNG hidden)" : "") +
             $"\nMaterials  {selected.Count(r => r.Type == 2)}     DDS  {selected.Count(r => r.Kind == "DDS" && r.Layer == "file")}";
         grid.Invalidate();
     }
@@ -232,9 +264,10 @@ internal sealed partial class CiRPer : Form
             {
                 materialChoice.Items.Add("Select material");
                 foreach (var b in plan.Choices)
-                    materialChoice.Items.Add(Clean(
-                        $"#{b.Material.Index} · {b.Property} · Mesh {b.Mesh?.Index.ToString() ?? "—"} {b.Role} · " +
-                        $"Slot {b.Slot?.ToString() ?? "—"} · {b.Material.Value("shader")} · {package.DisplayName(b.Material)}"));
+                    materialChoice.Items.Add((plan.Decisions.TryGetValue(b.Image, out var saved) && saved.Equals(b) ? "✓ " : "") +
+                        (b.Material == null ? $"Image #{b.Image.Index} · Full image" : Clean(
+                        $"Image #{b.Image.Index} · #{b.Material.Index} · {b.Property} · Mesh {b.Mesh?.Index.ToString() ?? "—"} {b.Role} · " +
+                        $"Slot {b.Slot?.ToString() ?? "—"} · {b.Material.Value("shader")} · {package.DisplayName(b.Material)}")));
                 materialChoice.SelectedIndex = plan.Choice + 1;
             }
         }
@@ -242,23 +275,34 @@ internal sealed partial class CiRPer : Form
         UpdateOutputs(added: added, focus: focus);
     }
 
+    private void MarkOutputs()
+    {
+        markedDds.Clear();
+        markedPng.Clear();
+        if (plan == null) return;
+        Resource At(Resource file) => visibleImages.Contains(file) ? file : RecordOf(file) ?? file;
+        foreach (var item in plan.Saved)
+            if (item.Value.EndsWith(".dds", StringComparison.Ordinal)) markedDds.Add(At(item.Key));
+            else if (item.Value.EndsWith(".png", StringComparison.Ordinal)) markedPng.Add(At(item.Key));
+        foreach (var map in plan.Maps)
+            if (!plan.Omitted.Contains(map.Name)) markedPng.Add(At(map.Image));
+    }
+
     private void UpdateOutputs(string path = null, Resource original = null, Resource added = null, string focus = null)
     {
+        if (gallery != null) viewer?.Close();
         bool oneFile = path != null;
-        bool png = oneFile && original == null && path.EndsWith(".png", StringComparison.Ordinal);
-        if (!oneFile || original?.Kind == "DDS")
-        {
-            markedDds.Clear();
-            foreach (var item in plan.Saved)
-                if (item.Value.EndsWith(".dds", StringComparison.Ordinal) && item.Key.Index is int id) markedDds.Add(id);
-        }
+        bool png = oneFile && path.EndsWith(".png", StringComparison.Ordinal);
+        if (!oneFile || png || original?.Kind == "DDS") MarkOutputs();
         zipTab.Text = $"ZIP Contents   ({plan.Count:N0})";
         if (!oneFile || png)
         {
-            markedPng.Clear();
-            foreach (var map in plan.Maps)
-                if (!plan.Omitted.Contains(map.Name) && map.Image.Index is int id) markedPng.Add(id);
-            if (plan.Gaps.Count == 0)
+            if (plan.Conflicts?.Count > 0)
+            {
+                Message("Conflicting PNG choices. Resolve the merged files in ZIP Contents before saving.", true);
+                status.Tag = true;
+            }
+            else if (plan.Gaps.Count == 0)
             {
                 if (status.Tag != null) Message("");
             }
@@ -283,7 +327,7 @@ internal sealed partial class CiRPer : Form
         if (oneFile && (png || original?.Kind == "DDS")) grid.Invalidate();
         ShowPlan(oneFile && !png);
         if (details.Visible && (focus != null || hasLinks || world?.Included.Count > 0 || toggled.Contains("technical"))) Describe(focus);
-        if (oneFile) export.Enabled = plan.Count > 0;
+        if (oneFile && !path.StartsWith(Package.WorldPath, StringComparison.Ordinal)) export.Enabled = plan.Count > 0;
         else UpdateCount();
     }
 
@@ -375,6 +419,7 @@ internal sealed partial class CiRPer : Form
             expanded.Clear();
             expandable.Clear();
             hiddenIssues.Clear();
+            visibleImages.Clear();
             ClearSelection();
             plan = null;
             ShowPlan();
@@ -478,6 +523,13 @@ internal sealed partial class CiRPer : Form
     private async Task SaveZip()
     {
         if (busy || plan == null || plan.Count == 0) return;
+        if (plan.Conflicts?.Count > 0)
+        {
+            View(zip);
+            Message("Select each conflicting PNG to include it. Uncheck it again to omit it for all uses.", true);
+            status.Tag = true;
+            return;
+        }
         using var dialog = new SaveFileDialog { DefaultExt = "zip", Filter = "ZIP archive (*.zip)|*.zip",
             FileName = DefaultZipName, RestoreDirectory = true, OverwritePrompt = false, DereferenceLinks = false };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;

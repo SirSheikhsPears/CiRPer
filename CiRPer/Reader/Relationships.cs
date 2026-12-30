@@ -144,11 +144,12 @@ internal sealed partial class Package
     }
 
     private void PlanMaps(ZipPlan plan, Dictionary<Resource, Resource> roots, HashSet<Resource> loose,
-        ZipPlan previous, HashSet<string> uncheckedFiles)
+        HashSet<Resource> excluded, HashSet<string> uncheckedFiles)
     {
         var details = roots == null ? null : new HashSet<Resource>(roots.Values);
         var uses = new List<(int Rank, Resource Material, Resource Mesh, string Role, string Stem,
-            string Mask, Resource Main, Resource Xys, Resource Packed, string Family)>();
+            string Mask, Resource Main, Resource Xys, Resource Packed, string Family, int? Slot)>();
+        var bySlot = new Dictionary<(Resource, Resource, string, int?), int>();
 
         ILookup<(string, int), Resource> substitutes = null;
         static string Decision(string family, string role, string mask, string property, char c, bool xy) =>
@@ -158,7 +159,7 @@ internal sealed partial class Package
             string channels = property switch
             {
                 "_MainTex" => "d", "_XYSMap" => "ns", "_APRMap" => "apr", "_ACIMap" => "aci",
-                _ => data[image.Offset + 87] == '5' || (data[image.Offset + 80] & 1) != 0 ? "nca" : "nc"
+                _ => image.HasAlpha ? "nca" : "nc"
             };
             if (channels == "nc" && set != null) plan.MapNotes.Add($"{set} · XYCA has no confirmed alpha channel.");
             foreach (char c in channels)
@@ -169,52 +170,68 @@ internal sealed partial class Package
         }
 
         DdsChoice? single = null;
+        var full = new List<Resource>();
+        var choices = new List<DdsChoice>();
         IEnumerable<Resource> Materials()
         {
-            // Confirmed conversions consume their DDS before resolving one remaining manual input.
             foreach (var row in plan.Originals)
                 if (row.Type == 2) yield return row;
-            if (loose == null || loose.Count == 0) yield break;
-            if (loose.Count > 1)
+            if (loose == null) yield break;
+            foreach (var image in loose.OrderBy(i => i.Offset).ToArray())
             {
-                plan.MapNotes.Add("Select one independent DDS or include its material to identify the channels.");
-                yield break;
-            }
-            var image = loose.First();
-            var texture = RelationshipRecord(image);
-            if (ImageSuffix(image) == null)
-                plan.MapNotes.Add("DDS is incomplete, unverified or BIN only.");
-            else if (relationshipLimited)
-                plan.MapNotes.Add("Material lookup incomplete: relationship limit reached.");
-            else if (texture == null || TextureImage(texture) != image)
-                plan.MapNotes.Add("No unique Texture2D record for this DDS.");
-            else if (!relationships.TryGetValue(texture, out var bindings))
-                plan.MapNotes.Add("No confirmed material property for this Texture2D.");
-            else
-            {
-                // A direct material link is repeated for each renderer or network use.
-                var options = bindings.GroupBy(b => (b.Material, b.Property))
+                if (!loose.Contains(image)) continue;
+                var texture = RelationshipRecord(image);
+                if (texture == null || TextureImage(texture) != image ||
+                    !relationshipLimited && !relationships.ContainsKey(texture))
+                {
+                    full.Add(image);
+                    continue;
+                }
+                var options = relationshipLimited ? new List<DdsChoice>() : relationships[texture].GroupBy(b => (b.Material, b.Property))
                     .SelectMany(g => g.Any(b => b.Use != null) ? g.Where(b => b.Use != null) : g)
                     .Select(b => (Image: image, b.Material, b.Property, b.Mesh, b.Model.Role, b.Model.Slot))
-                    .Distinct().ToArray();
-                int choice = 0;
-                if (options.Length != 1)
+                    .Distinct().ToList();
+                if (options.Count != 1)
                 {
-                    var prior = previous?.Choices;
-                    plan.Choices = prior != null && prior.SequenceEqual(options) ? prior : options;
-                    choice = plan.PausedChoice is DdsChoice saved ? Array.IndexOf(options, saved) : -1;
-                    plan.Choice = choice;
+                    options.Add((image, null, null, null, null, null));
+                    int pick = plan.Decisions.TryGetValue(image, out var saved) ? options.IndexOf(saved) : -1;
+                    if (pick >= 0) plan.Choice = choices.Count + pick;
+                    choices.AddRange(options);
+                    if (pick < 0)
+                    {
+                        plan.MapNotes.Add($"#{image.Index} · " + (relationshipLimited ?
+                            "Link limit reached. Select full image." : "Select material or full image."));
+                        continue;
+                    }
+                    single = options[pick];
                 }
-                if (choice >= 0 && choice < options.Length)
+                else single = options[0];
+                var b = single.Value;
+                if (b.Material != null && excluded.Contains(b.Material))
                 {
-                    var b = options[choice];
-                    single = b;
-                    plan.Context = new { texture = texture.Index, material = b.Material.Index, b.Property,
-                        shader = b.Material.Value("shader"), mesh = b.Mesh?.Index, b.Role, b.Slot };
-                    yield return b.Material;
+                    plan.MapNotes.Add($"#{image.Index} · Material #{b.Material.Index} excluded. Restore it to interpret channels.");
+                    continue;
                 }
-                else plan.MapNotes.Add("Select material to resolve the DDS property or model.");
+                if (b.Material == null) { full.Add(image); continue; }
+                yield return b.Material;
+                if (!loose.Contains(image))
+                {
+                    plan.Contexts.Add(new { texture = texture.Index, material = b.Material.Index, b.Property,
+                        shader = b.Material.Value("shader"), mesh = b.Mesh?.Index, b.Role, b.Slot });
+                    continue;
+                }
+                // An unsupported binding did not consume this input. Multiple choices already offer the full image.
+                if (options.Count != 1) continue;
+                DdsChoice whole = (image, null, null, null, null, null);
+                choices.Add(whole);
+                if (plan.Decisions.TryGetValue(image, out var chosen) && chosen.Equals(whole))
+                {
+                    plan.Choice = choices.Count - 1;
+                    full.Add(image);
+                }
+                else plan.MapNotes.Add($"#{image.Index} · Select full image to keep all channels.");
             }
+            if (choices.Count > 0) plan.Choices = choices.ToArray();
         }
         foreach (var material in Materials())
         {
@@ -267,9 +284,7 @@ internal sealed partial class Package
                 if (!slots.TryGetValue(property, out var link)) reason = "No binding confirmed";
                 else if (link.Texture == null) reason = link.Missing;
                 else if (TextureImage(link.Texture) is not Resource image) reason = "No unique image";
-                else if (image.Kind != "DDS") reason = "Not DDS";
-                else if (ImageSuffix(image) == null) reason = "Incomplete, unsupported or BIN only";
-                else if ((char)data[image.Offset + 87] is not ('1' or '5')) reason = "Expected DXT1 or DXT5";
+                else if (ImageIssue(image) is string issue) reason = issue;
                 else return image;
                 if (!single.HasValue || single.Value.Property == property)
                     plan.MapNotes.Add($"{label} · {property} · {reason}");
@@ -281,17 +296,21 @@ internal sealed partial class Package
                     (slot is "_ACIMap" or "_APRMap" or "_XYCAMap" or "_CCCMap" ||
                     slot == "_XYSMap" && !xysSlot))
                     plan.MapNotes.Add($"{label} · {slot} · Not supported for this shader");
-            // Anchor decisions to the confirmed slots, even for one loose image or a reduced set.
+            // One material has at most one confirmed binding per property. Only the output grouping depends on bytes.
             var diffuse = Source("_MainTex");
             var normal = xysSlot ? Source("_XYSMap") : null;
             var channels = mask.Length == 0 ? null : Source(mask);
-            string family = $"{Key(diffuse)}:{Key(normal)}:{Key(channels)}";
+            string family = $"material:{material.Index}";
             List<(Resource Image, string Property)> missing = null;
             Resource Input(Resource image, string property)
             {
                 if (image == null || single.HasValue && single.Value.Property != property) return null;
-                if (!plan.Paths.ContainsKey(image))
+                if (!plan.Paths.ContainsKey(image) && single?.Image != image)
                 {
+                    if (excluded.Contains(image) && image.Kind != "DDS") return null;
+                    if (image.Kind != "DDS") { loose?.Remove(image); return image; }
+                    if (!excluded.Contains(image) && plan.Manual.Contains(Records[image.Index.Value]))
+                    { loose?.Remove(image); return image; }
                     substitutes ??= plan.Originals.Where(r => r.Kind == "DDS" && ImageSuffix(r) == ".dds")
                         .ToLookup(r => (r.Sha256, r.Size));
                     var other = substitutes[(image.Sha256, image.Size)].FirstOrDefault();
@@ -321,19 +340,28 @@ internal sealed partial class Package
 
             if (single is DdsChoice context)
             {
-                if (uses.Any(u => u.Family == family && u.Mask == mask && u.Role == (context.Role ?? "unspecified")))
+                var key = (material, context.Mesh, context.Role, context.Slot);
+                if (bySlot.TryGetValue(key, out int match))
+                {
+                    var prior = uses[match];
+                    prior.Main ??= main;
+                    prior.Xys ??= xys;
+                    prior.Packed ??= packed;
+                    uses[match] = prior;
                     continue;
+                }
+                bySlot.Add(key, uses.Count);
                 string name = context.Mesh == null ? $"Material-{material.Index}" :
                     ModelStem(context.Mesh, context.Role == "LOD", plan.Paths.ContainsKey(context.Mesh) ? roots : null);
-                uses.Add((3, material, context.Mesh, context.Role ?? "unspecified", name, mask, main, xys, packed, family));
+                uses.Add((3, material, context.Mesh, context.Role ?? "unspecified", name, mask, main, xys, packed, family, context.Slot));
                 continue;
             }
 
             var models = links.Where(b => b.Mesh != null && plan.Paths.ContainsKey(b.Mesh))
-                .Select(b => (b.Mesh, Role: b.Model.Role ?? "unspecified")).Distinct().ToList();
+                .Select(b => (b.Mesh, Role: b.Model.Role ?? "unspecified", b.Model.Slot)).Distinct().ToList();
             if (models.Count == 0)
-                models.Add((null, ModelRole(material) switch { "detail" => "DETAIL", "lod" => "LOD", _ => "unspecified" }));
-            foreach (var (mesh, role) in models)
+                models.Add((null, ModelRole(material) switch { "detail" => "DETAIL", "lod" => "LOD", _ => "unspecified" }, null));
+            foreach (var (mesh, role, slotIndex) in models)
             {
                 if (missing != null)
                     foreach (var (image, property) in missing)
@@ -349,26 +377,32 @@ internal sealed partial class Package
                     rank = (role == "LOD" ? roots.ContainsKey(mesh) : details.Contains(mesh)) ? 0 : 1;
                     stem = ModelStem(mesh, role == "LOD", roots);
                 }
-                uses.Add((rank, material, mesh, role, stem, mask, main, xys, packed, family));
+                uses.Add((rank, material, mesh, role, stem, mask, main, xys, packed, family, slotIndex));
             }
         }
 
         // A selected pair names the set before a lone model or a material-only selection.
         var targets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         static string Key(Resource image) => image == null ? null : image.Sha256 + "-" + image.Size;
+        var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var groups = uses.OrderBy(u => u.Rank).ThenBy(u => u.Material.Index).ThenBy(u => u.Mesh?.Index)
             .GroupBy(u => (u.Role, u.Mask, Main: Key(u.Main), Xys: Key(u.Xys), Packed: Key(u.Packed)));
         foreach (var group in groups)
         {
             var families = group.Select(u => u.Family).Distinct().ToArray();
             string set = null;
-            foreach (var (_, material, mesh, role, stem, mask, main, xys, packed, _) in group)
+            foreach (var (_, material, mesh, role, stem, mask, main, xys, packed, _, slot) in group)
             {
                 string suffix = role == "LOD" ? "_lod" : "";
                 string target = stem + suffix;
                 if (!targets.TryGetValue(target, out string prior)) targets.Add(target, set ?? target);
                 else if (prior != set) target = stem + "-t" + material.Index + suffix;
-                plan.MapUses.Add((mesh, material, role, set ?? target, target));
+                if (set == null && !reserved.Add(target))
+                {
+                    int n = 2;
+                    while (!reserved.Add(target = stem + "-t" + material.Index + "-" + n++ + suffix)) { }
+                }
+                plan.MapUses.Add((mesh, material, role, slot, set ?? target, target));
                 if (set != null) continue;
                 set = target;
                 void Add(Resource image, string property)
@@ -389,6 +423,19 @@ internal sealed partial class Package
                 Add(xys, "_XYSMap");
                 Add(packed, mask);
             }
+        }
+        var paths = new HashSet<string>(plan.Maps.Select(m => m.Name), StringComparer.OrdinalIgnoreCase);
+        foreach (var image in full)
+        {
+            if (image.Kind == "PNG" && plan.Paths.ContainsKey(image)) continue;
+            string raw = DisplayName(image, file: true);
+            string ext = ImageSuffix(image);
+            if (raw.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) raw = raw.Substring(0, raw.Length - ext.Length);
+            string name = Stem(raw, "Texture");
+            string path = $"derived/{name}.png";
+            int n = 1;
+            while (!paths.Add(path)) path = $"derived/{name}-{image.Index}-{n++}.png";
+            plan.Maps.Add((image, path, path, "Full image", null, '*', false, $"full:{image.Offset}:{image.Size}"));
         }
     }
 
@@ -467,7 +514,7 @@ internal sealed partial class Package
         {
             if (image.CanExport && CandidateImageSuffix(image) != null && CompleteImage(data, image, out string format, out _))
                 imageFormats.Add(image, format);
-            if (image.Value("context") is not ("UnityEngine.Texture2D" or "ColossalFramework.Importers.Image")) continue;
+            if (image.Value("context") is not ("UnityEngine.Texture2D" or "ColossalFramework.Importers.Image" or "ColossalFramework.UI.UITextureAtlas")) continue;
             int id = image.Index.Value;
             textureImages[id] = textureImages.ContainsKey(id) ? null : image;
         }

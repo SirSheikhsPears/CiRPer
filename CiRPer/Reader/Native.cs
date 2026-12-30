@@ -82,7 +82,7 @@ internal static class Native
             component["aiVersion"] = ai.Groups["version"].Value;
             component["aiToken"] = aqn.Substring(aqn.LastIndexOf('=') + 1).ToLowerInvariant();
         }
-        if (type is "CustomAssetMetaData" or "MapMetaData" or "SaveGameMetaData" or
+        if (type.EndsWith("MetaData", StringComparison.Ordinal) || type is
             "AssetDataWrapper+UserAssetData" or "ColossalFramework.Packaging.Package+Asset")
             canonical = names.Length == 3 && Regex.IsMatch(names[2],
                 @"\AVersion=[0-9]+(?:\.[0-9]+){3}, Culture=neutral, PublicKeyToken=null\z");
@@ -160,15 +160,21 @@ internal static class Native
             return new InvalidDataException($"Unsupported field {context}.{key} ({type})");
         }
         // PackageHelper.CustomDeserialize. Nested parade arrays have fixed element types.
-        int Elements(string type, Props models = null, int parent = -1)
+        int Elements(string type, Props models = null, int parent = -1, int modField = -1)
         {
             int count = type == "ParadeGroupInfo+Vehicle" ? 1 : r.Count();
+            void Mark()
+            {
+                if (modField >= 0)
+                    record.ModFields[record.ModFields.Count - 1] = (modField, valueStart, r.Position - valueStart);
+            }
+            Mark();
             for (int i = 0; i < count; i++)
             {
                 int begin = r.Position;
                 switch (type)
                 {
-                    case "ModInfo[]": r.Str(4096); r.Skip(8); break;
+                    case "ModInfo[]": r.Str(4096); r.Skip(8); Mark(); break;
                     case "VehicleInfo+VehicleTrailer[]": Asset(models, "trailer", r.Str(4096)); r.Skip(8); break;
                     case "PropInfo+Variation[]" or "TreeInfo+Variation[]" or "DisasterProperties+DisasterSettings[]":
                         r.Str(4096); r.Skip(4); break;
@@ -273,8 +279,8 @@ internal static class Native
                     (key != "type" || type != "CustomAssetMetaData+Type" || summary.ContainsKey("assetType")))
                     summary["resourceReferencesPartial"] = true;
                 bool metadata = owner is "CustomAssetMetaData" or "MapMetaData" or "SaveGameMetaData";
-                if (metadata && key == "mods" && record != null)
-                    record.ModStart = record.ModStart == -1 && type == "ModInfo[]" ? valueStart : -2;
+                bool mods = metadata && key == "mods" && record != null;
+                if (mods) (record.ModFields ??= new()).Add((i, valueStart, -1));
                 if (metadata && key == "assetRef" &&
                     (!canonical || type != "ColossalFramework.Packaging.Package+Asset" || summary.ContainsKey(key)))
                     summary["resourceReferencesPartial"] = true;
@@ -368,7 +374,8 @@ internal static class Native
                         bool model = owner == "NetInfo" &&
                             ((key == "m_segments" && type == "NetInfo+Segment[]") ||
                              (key == "m_nodes" && type == "NetInfo+Node[]"));
-                        int n = Elements(type, model || wanted == type ? summary : null);
+                        int n = Elements(type, model || wanted == type ? summary : null,
+                            modField: mods && type == "ModInfo[]" ? i : -1);
                         if (wanted == type || key is "m_lanes" or "m_segments" or "m_nodes" or "m_props" or "mods") summary[key] = n;
                         break;
                 }
@@ -426,7 +433,7 @@ internal static class Native
             context = root;
             info["root"] = root;
             if (!knownIdentity) record = null;
-            if (!knownIdentity && (root is "CustomAssetMetaData" or "MapMetaData" or "SaveGameMetaData" or "AssetDataWrapper+UserAssetData"))
+            if (!knownIdentity && (root.EndsWith("MetaData", StringComparison.Ordinal) || root == "AssetDataWrapper+UserAssetData"))
                 info["linkIssue"] = "Unsupported native type identity";
             string name = r.Str(2048);
             info["name"] = name;

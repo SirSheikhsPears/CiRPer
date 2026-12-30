@@ -11,7 +11,7 @@ internal sealed class ZipContents : Panel
 {
     private readonly ListBox contents = new() { Dock = DockStyle.Fill, DrawMode = DrawMode.OwnerDrawVariable,
         IntegralHeight = false, BackColor = Surface, ForeColor = Primary, BorderStyle = BorderStyle.None,
-        AccessibleName = "ZIP contents", AccessibleDescription = "Space toggles a file or restores an exclusion." };
+        AccessibleName = "ZIP contents", AccessibleDescription = "Enter previews a PNG. Space toggles a file or restores an exclusion." };
     private readonly Label zipName = new() { Dock = DockStyle.Top, Height = 40, AutoEllipsis = true,
         TextAlign = ContentAlignment.BottomLeft, UseMnemonic = false };
     private readonly Label planned = new() { Dock = DockStyle.Bottom, Height = 64, ForeColor = ZipWhite,
@@ -22,6 +22,7 @@ internal sealed class ZipContents : Panel
     private Package.ZipPlan plan;
     private Predicate<Resource> hidden;
     internal event Action<string, string, Resource> OutputChanged;
+    internal event Action<string[], int> PreviewRequested;
     internal event Action<Resource> Restore, Dismiss;
 
     private sealed class ZipLine(string name, string kind, string note = null, Resource omitted = null,
@@ -30,6 +31,7 @@ internal sealed class ZipContents : Panel
         internal readonly string Name = name, Note = note, Path = path, Key = key ?? path;
         internal string Kind = kind;
         internal readonly Resource Omitted = omitted, Original = original;
+        internal bool Png => Path?.EndsWith(".png", StringComparison.Ordinal) == true;
         public override string ToString() => Name + "  " + Kind;
     }
 
@@ -74,6 +76,23 @@ internal sealed class ZipContents : Panel
         };
         Rectangle RestoreBox(Rectangle r) => new(r.Right - Px(132), r.Top + 1, Px(96), r.Height - 3);
         Rectangle CloseBox(Rectangle r) => new(r.Right - Px(34), r.Top, Px(32), r.Height);
+        Rectangle PreviewBox(Graphics g, Rectangle r, ZipLine line)
+        {
+            if (!line.Png) return Rectangle.Empty;
+            int left = r.Left + Px(24);
+            int w = TextRenderer.MeasureText(g, "Preview", small).Width + Px(8);
+            int end = r.Right - TextRenderer.MeasureText(g, line.Kind, small).Width - Px(6);
+            int x = Math.Min(left + TextRenderer.MeasureText(g, line.Name, contents.Font).Width, end - w);
+            return new Rectangle(Math.Max(left, x), r.Top + 1, w, r.Height - 3);
+        }
+        void Preview(ZipLine line)
+        {
+            if (!Enabled || !line.Png) return;
+            var files = contents.Items.Cast<ZipLine>().Where(x => x.Png).Select(x => x.Path).ToArray();
+            int index = Array.IndexOf(files, line.Path);
+            if (index >= 0) PreviewRequested?.Invoke(files, index);
+        }
+        contents.PreviewKeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) e.IsInputKey = true; };
         contents.DrawItem += (_, e) =>
         {
             if (e.Index < 0 || e.Index >= contents.Items.Count) return;
@@ -110,6 +129,13 @@ internal sealed class ZipContents : Panel
                 else ControlPaint.DrawMenuGlyph(g, check, MenuGlyph.Checkmark, Canvas, ReaderBlue);
             }
             int left = r.Left + Px(indent ? 24 : 2);
+            if (line.Png)
+            {
+                var box = PreviewBox(g, r, line);
+                g.FillRectangle(button, box);
+                TextRenderer.DrawText(g, "Preview", small, box, ReaderBlue, flags | TextFormatFlags.HorizontalCenter);
+                right = box.Left - Px(3);
+            }
             if (right > left)
                 TextRenderer.DrawText(g, line.Name, section || heading ? bold : contents.Font,
                     Rectangle.FromLTRB(left, r.Top, right, r.Bottom),
@@ -147,6 +173,12 @@ internal sealed class ZipContents : Panel
             if (e.Button != MouseButtons.Left) return;
             int i = RowAt(e.Location, out var bounds);
             if (i < 0) return;
+            var line = (ZipLine)contents.Items[i];
+            if (line.Png)
+            {
+                using var g = contents.CreateGraphics();
+                if (PreviewBox(g, bounds, line).Contains(e.Location)) { Preview(line); return; }
+            }
             if (((ZipLine)contents.Items[i]).Key != null || RestoreBox(bounds).Contains(e.Location)) Change(i);
             else if (CloseBox(bounds).Contains(e.Location)) Change(i, true);
         };
@@ -154,6 +186,8 @@ internal sealed class ZipContents : Panel
         {
             if (e.KeyCode is not (Keys.Enter or Keys.Space)) return;
             e.SuppressKeyPress = true;
+            if (e.KeyCode == Keys.Enter && contents.SelectedItem is ZipLine { Png: true } line)
+            { Preview(line); return; }
             Change(contents.SelectedIndex);
         };
     }
@@ -208,13 +242,14 @@ internal sealed class ZipContents : Panel
                     Add("derived/", derived);
                 foreach (var item in plan.Derived)
                     Add(System.IO.Path.GetFileName(item.Name), item.Row.Type == 4 ? "OBJ" : item.Row.Type == 2 ? "JSON" :
-                        item.Name.EndsWith(".txt", StringComparison.Ordinal) ? "Skyve TXT" : "Generated PNG",
+                    item.Name.EndsWith(".txt", StringComparison.Ordinal) ? "Skyve TXT" : "Terrain PNG",
                         item.Name + " · Planned if supported", path: item.Name, key: item.Key);
                 foreach (var map in plan.Maps)
-                    Add(map.Name.Substring("derived/".Length), "Generated PNG", map.Name + " · " + map.Property +
+                    Add(map.Name.Substring("derived/".Length), plan.Conflicts?.Contains(map.Name) == true ? "Conflict" :
+                        map.Channel == '*' ? "Full PNG" : "Map PNG", map.Name + " · " + (map.Property ?? "Full image") +
                         (map.Channel != 'n' ? "" : map.FromXY ? " · Z = f(X,Y)" : " · Z = 1"), path: map.Name, key: map.Key);
                 if (plan.Conflicts?.Count > 0)
-                    Add("Merged PNGs · Review conflicting choices", "Included", string.Join("\n", plan.Conflicts));
+                    Add("Check each conflict to include it, then uncheck to omit", "Review", string.Join("\n", plan.Conflicts));
                 for (int i = 0; i < plan.MapNotes.Count; i++)
                     if (plan.ExclusionNotes?.ContainsKey(i) != true)
                         Add(plan.MapNotes[i], "Map note", plan.MapNotes[i]);
@@ -259,7 +294,7 @@ internal sealed class ZipContents : Panel
                 if (hidden(row) || gaps?.Contains(row) == true) continue;
                 if (!heading) Add("Excluded by you", null);
                 heading = true;
-                Add(Clean(package.DisplayName(row, file: true)) + (row.Kind == "DDS" ? ".dds" : ".bin"), "Restore",
+                Add(package.EntryName(row), "Restore",
                     $"#{row.Index} · Restore to export. × hides this notice only.", row);
             }
             if (gaps != null)
@@ -268,7 +303,7 @@ internal sealed class ZipContents : Panel
                     var dds = source.Key;
                     if (hidden(dds)) Add($"DDS #{dds.Index} · Restore via Use", "");
                     else Add($"DDS #{dds.Index} · Excluded by you", "Restore",
-                        Clean(package.DisplayName(dds, file: true)) + ".dds · Restore to export. × hides this notice only.", dds);
+                        package.EntryName(dds) + " · Restore to export. × hides this notice only.", dds);
                     foreach (var group in source.GroupBy(g => g.Value, HashSet<Resource>.CreateSetComparer()))
                         Missing("Missing maps · " + string.Join(", ", group.Select(g => g.Key.Map)), group.Key);
                 }

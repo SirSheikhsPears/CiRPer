@@ -45,7 +45,9 @@ internal sealed partial class CiRPer
         AccessibleName = "Search recorded names or Workshop IDs", BorderStyle = BorderStyle.FixedSingle,
         BackColor = Canvas, ForeColor = Primary };
 
-    private Package.ModList mods;
+    private Package.ModList[] modFields = Array.Empty<Package.ModList>();
+    private Package.ModList mods => Package.SingleMod(modFields);
+    private static bool ModKey(string key) => key.StartsWith("mods:", StringComparison.Ordinal);
     private readonly TreeView results = new() { Dock = DockStyle.Bottom, Visible = false, ShowLines = false,
         BackColor = Surface, ForeColor = Primary, BorderStyle = BorderStyle.None, AccessibleName = "Search results" };
 
@@ -58,15 +60,26 @@ internal sealed partial class CiRPer
         try
         {
             nodes.Clear();
-            if (toggled.Contains("mods"))
+            if (!toggled.Contains("used"))
             {
-                for (int i = 0; i < mods.Entries.Count; i++)
+                foreach (var list in modFields.Where(x => toggled.Contains(x.Key)))
                 {
-                    var (name, id) = mods.Entries[i];
-                    if (!Match(name) && !Match(id)) continue;
-                    if (nodes.Count == 256) { nodes.Add("More matches · narrow your search."); break; }
-                    string label = name.Length == 0 || name == id ? "" : Clean(name) + " · ";
-                    nodes.Add($"[{i}] {label}{id ?? "No Workshop ID"}");
+                    var root = nodes.Add("");
+                    int hits = 0;
+                    for (int i = 0; i < list.Entries.Count; i++)
+                    {
+                        var (name, raw, id) = list.Entries[i];
+                        if (id == null && name is "0" or "18446744073709551615") name = "";
+                        if (!Match(name) && !Match(id)) continue;
+                        if (++hits > 256) continue;
+                        string label = name.Length == 0 || name == id ? "" : Clean(name) + " · ";
+                        root.Nodes.Add($"[{i}] {label}{id ?? "No usable Workshop ID (stored " + raw + ")"}");
+                    }
+                    int visible = root.Nodes.Count;
+                    root.Text = $"Field [{list.Field}] · {visible}/{hits} shown · {hits - visible} hidden by limit · " +
+                        $"{list.Entries.Count - hits} filtered · {list.Count - list.Entries.Count} unread";
+                    if (hits == 0) root.Nodes.Add("No matches among read entries.");
+                    root.Expand();
                 }
             }
             else
@@ -95,6 +108,7 @@ internal sealed partial class CiRPer
     private void SaveList(string name)
     {
         bool onlyMods = name == Package.Lists[0];
+        if (name != Package.Lists[1] && mods == null) return;
         if (onlyMods && mods.Ids.Length == 0) { Message("No Workshop IDs to save. " + mods.Summary); return; }
         byte[] content = onlyMods ? mods.Txt : world.Files[name];
         bool incomplete = name != Package.Lists[1] && mods.Entries.Count != mods.Count ||
@@ -223,14 +237,16 @@ internal sealed partial class CiRPer
                     }
                     return;
                 }
-                if (item.Key is "mods" or "used")
-                {
-                    toggled.Remove(item.Key == "mods" ? "used" : "mods");
-                    results.Visible = recordedSearch.Visible = !toggled.Contains(item.Key);
-                }
+                if (item.Key == "used") toggled.RemoveWhere(ModKey);
+                else if (ModKey(item.Key)) toggled.Remove("used");
                 if (!toggled.Add(item.Key)) toggled.Remove(item.Key);
                 else if (item.Key == "properties") toggled.RemoveWhere(k => k.StartsWith("properties/", StringComparison.Ordinal));
-                if (results.Visible && item.Key is ("mods" or "used")) FilterLists();
+                if (item.Key == "used" || ModKey(item.Key))
+                {
+                    bool any = toggled.Contains("used") || toggled.Any(ModKey);
+                    results.Visible = recordedSearch.Visible = any;
+                    if (any) FilterLists();
+                }
                 Describe(item.Key);
                 return;
             }
@@ -249,7 +265,7 @@ internal sealed partial class CiRPer
         {
             detailOwner = null;
             world = null;
-            mods = null;
+            modFields = Array.Empty<Package.ModList>();
             results.Visible = recordedSearch.Visible = false;
             results.Nodes.Clear();
             card = null;
@@ -260,12 +276,13 @@ internal sealed partial class CiRPer
         if (detailOwner != r)
         {
             toggled.Clear();
+            toggled.Add("properties");
             itemText = null;
             results.Visible = recordedSearch.Visible = false;
             results.Nodes.Clear();
             recordedSearch.Clear();
             world = package.WorldOf(r);
-            mods = world == null ? package.ModsOf(r) : world.Mods;
+            modFields = world?.ModFields ?? package.ModsOf(r);
             card = world?.Card ?? package.PropertiesOf(r);
             detailOwner = r;
         }
@@ -362,7 +379,7 @@ internal sealed partial class CiRPer
         }
 
         string name = Clean(package.DisplayName(r));
-        var shownImage = r.Type == 3 ? package.TextureImage(r) : r;
+        var shownImage = r.Layer == "record" ? package.TextureImage(r) ?? r : r;
         var info = package.ImageInfo(shownImage);
         bool hasImage = info.Format != "—";
         void Link(string key, string label, bool primary = false)
@@ -377,7 +394,7 @@ internal sealed partial class CiRPer
             bool open = toggled.Contains(key) != key.StartsWith("properties/", StringComparison.Ordinal);
             if (nested) Put("    ", Primary);
             Link(key, (open ? "▼  " : "▶  ") + Clean(label), !nested);
-            if (key == "mods")
+            if (mods != null && key == mods.Key)
             {
                 Put("    ", Primary);
                 Link(Package.Lists[0], "Export mods to TXT");
@@ -543,7 +560,7 @@ internal sealed partial class CiRPer
         foreach (var message in card.Notices) Notice(message);
         if (r.Protected) Put(r.CanSample ? "Export · Separate sample ZIP only.\n" : "Export unavailable · Uncertain boundaries.\n", Secondary);
         Put("\t\t\n", Headings, rule);
-        if (world == null && card.Kind != null && Disclosure("properties", "Properties"))
+        if (!simulation && card.Kind != null && Disclosure("properties", "Properties"))
         {
             if (card.Rows.Count == 0) Put("No additional settings were confirmed.\n", Secondary);
             foreach (var group in card.Rows.GroupBy(x => x.Group).OrderBy(g =>
@@ -576,17 +593,22 @@ internal sealed partial class CiRPer
             }
             package.DescribeItems(card, label => Disclosure("properties/items:" + label, label, true), ShowItem);
         }
-        if (mods != null)
+        if (modFields.Length > 0)
         {
-            if (Disclosure("mods", $"Recorded mods ({mods.Count})"))
-                Put("Search below by name or Workshop ID. Export uses the full list.\n", Secondary);
-            Put("Recorded at save time. This list does not prove which mods are required.\n", Secondary);
-            if (mods.Entries.Count != mods.Count) Notice("Part of this list could not be read. Export covers readable entries only. " + mods.Summary);
-            else if (mods.Ids.Length != mods.Count) Put(mods.Summary + " in TXT.\n", Secondary);
+            if (modFields.Length > 1) Notice("Multiple recorded lists. Mods and combined TXT are unavailable.");
+            foreach (var list in modFields)
+            {
+                if (list.Count == null) { Notice($"Recorded mods · field [{list.Field}] · {list.Issue}"); continue; }
+                if (Disclosure(list.Key, $"Recorded mods ({list.Count}) · Field [{list.Field}]"))
+                    Put($"Search by name or Workshop ID. Confirmed bytes at +{list.Start} · {list.Size} B.\n", Secondary);
+                Put(list.Summary + (mods == null ? " for ID selection.\n" : " in TXT.\n"), Secondary);
+                if (list.Issue != null) Notice(list.Issue + " Only complete entries are available.");
+            }
+            Put("Recorded when saved. This list does not prove which mods are required.\n", Secondary);
         }
         else if (r.Type is 100 or 101 or 103)
         {
-            if (r.ModStart != -1 || r.Warning != null || r.Error != null)
+            if (r.ModFields != null || r.Warning != null || r.Error != null || r.Protected || r.Info.ContainsKey("linkIssue"))
                 Notice("Recorded mods unavailable. The list is incomplete or ambiguous. Try an intact copy.");
             else Line("Recorded mods", "Not recorded");
         }
@@ -615,9 +637,11 @@ internal sealed partial class CiRPer
                         Link(Package.Lists[2], "Export mods and assets to TXT");
                         Put("\n", Primary);
                     }
-                    if (world.Missing.Count != 0) Notice("Partial list. Some entries could not be matched or read. Check these groups in the game · " + string.Join(", ", world.Missing));
+                    if (world.Missing.Count != 0) Notice("Partial list. Only confirmed entries are included.");
                     Put("Only direct uses found in this save. Other assets may still be needed.\n", Secondary);
                 }
+                if (world.Problems != null)
+                    foreach (var problem in world.Problems) Notice(problem.Category + " · " + problem.Reason);
                 int available = Package.Layers.Count(world.Files.ContainsKey);
                 if (available < Package.Layers.Length)
                     Disclosure("terrain", world.Errors.Count == 0 ? "Load terrain & resources" : "Retry missing images");
@@ -637,7 +661,7 @@ internal sealed partial class CiRPer
                 Put("For TXT in ZIP, select the metadata record. Choose individual lists in ZIP Contents.\n", Secondary);
         }
         string State(Resource item) => plan?.Saved.ContainsKey(item) == true ? "Yes" :
-            selected.Contains(item) ? "Input only" : excluded.Contains(item) ? "Excluded" : "No";
+            selected.Contains(item) || plan?.Inputs.Contains(item) == true ? "Input only" : excluded.Contains(item) ? "Excluded" : "No";
         var relationships = package.RelationshipDetails(r, true).ToArray();
         tableStart = text.Length;
         hasLinks = relationships.Length > 0;

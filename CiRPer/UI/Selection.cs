@@ -48,7 +48,7 @@ internal sealed partial class CiRPer
             if (plan != null) uncheckedFiles.Remove(plan.Paths[item]);
             dismissed.Remove(item);
             manual.Remove(item);
-            if (item.Type == 2 || (item.Layer == "file" && item.Kind == "DDS")) excluded.Add(item);
+            if (item.Type == 2 || item.Layer == "file" && item.Kind is "DDS" or "PNG" or "JPEG") excluded.Add(item);
         }
         else
         {

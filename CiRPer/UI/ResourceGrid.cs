@@ -82,16 +82,16 @@ internal sealed partial class CiRPer
             else
                 ControlPaint.DrawBorder(e.Graphics, box, Primary, ButtonBorderStyle.Solid);
             var row = shown[e.RowIndex];
-            if (row.Layer == "record" && row.Index is int id && expandable.Contains(id) && !expanded.Contains(id))
+            if (row.Layer is "file" or "record")
             {
                 int x = box.Right + 8 * grid.DeviceDpi / 96;
-                if (markedPng.Contains(id))
+                if (markedPng.Contains(row))
                 {
                     TextRenderer.DrawText(e.Graphics, "● PNG", grid.Font,
                         Rectangle.FromLTRB(x, cell.Top, cell.Right, cell.Bottom), ReaderBlue, BadgeFlags);
                     x += pngWidth + 3 * grid.DeviceDpi / 96;
                 }
-                if (markedDds.Contains(id))
+                if (markedDds.Contains(row))
                     TextRenderer.DrawText(e.Graphics, "● DDS", grid.Font,
                         Rectangle.FromLTRB(x, cell.Top, cell.Right, cell.Bottom), ReaderBlue, BadgeFlags);
             }
@@ -113,6 +113,7 @@ internal sealed partial class CiRPer
         {
             if (listing) return;
             if (details.Visible) Describe();
+            else if (detailOwner != CurrentRow) detailOwner = null;
             Pick();
         };
         grid.CellClick += (_, e) =>
@@ -205,9 +206,8 @@ internal sealed partial class CiRPer
             "Needs review" => r.Priority != 0,
             "Meshes" => r.Layer == "record" && r.Type == 4,
             "Materials" => r.Layer == "record" && r.Type == 2,
-            "Textures" => (r.Layer == "record" && r.Type == 3) ||
-                (r.Layer == "file" && RecordOf(r)?.Type == 3 &&
-                    r.Kind is "DDS" or "PNG" or "JPEG" or "GIF" or "BMP" or "WEBP"),
+            "Textures" => (r.Layer == "record" && (r.Type == 3 || package.TextureImage(r) != null)) ||
+                (r.Layer == "file" && r.Kind is "DDS" or "PNG" or "JPEG" or "GIF" or "BMP" or "WEBP"),
             "Index" => r.Layer == "record",
             "Objects" => r.Layer == "object",
             "Metadata" => r.Layer == "metadata" || r.Kind.EndsWith("MetaData", StringComparison.Ordinal) ||
@@ -253,6 +253,10 @@ internal sealed partial class CiRPer
                 return true;
             });
         }
+        visibleImages.Clear();
+        foreach (var row in shown)
+            if (row.Layer == "file") visibleImages.Add(row);
+        MarkOutputs();
         expand.Enabled = expandable.Count != 0;
         expand.Text = expandable.Count != 0 && expandable.IsSubsetOf(expanded) ? "Collapse All" : "Expand All";
         listing = true;
@@ -274,6 +278,7 @@ internal sealed partial class CiRPer
         }
         finally { listing = false; }
         if (details.Visible) Describe(focus);
+        else if (detailOwner != CurrentRow) detailOwner = null;
         UpdateCount();
     }
 

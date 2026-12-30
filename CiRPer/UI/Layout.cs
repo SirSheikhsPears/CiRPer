@@ -306,6 +306,7 @@ internal sealed partial class CiRPer
             tabs.Controls.Add(tab);
         }
         zip.Configure(family, tabFont, dismissed.Contains);
+        zip.PreviewRequested += OpenTexture;
         zip.OutputChanged += ToggleOutput;
         zip.Restore += row => { if (row.CanExport && excluded.Remove(row)) { manual.Add(row); RebuildSelection(); } };
         zip.Dismiss += row => { dismissed.Add(row); ShowPlan(); };

@@ -15,7 +15,9 @@ internal sealed partial class Package
         internal readonly AssetCard Card = new();
         internal Resource Root, Source, SteamPreview, Thumbnail;
         internal string HeaderError;
-        internal ModList Mods;
+        internal ModList[] ModFields;
+        internal ModList Mods => SingleMod(ModFields);
+        internal List<(string Category, string Reason)> Problems;
         internal int Version;
         internal Dictionary<string, (int Start, int Size)> Sections;
         internal Dictionary<string, byte[]> Files = new();
@@ -41,10 +43,13 @@ internal sealed partial class Package
 
     internal sealed class ModList
     {
-        internal readonly List<(string Name, string Id)> Entries = new();
-        internal string[] Ids;
+        internal readonly List<(string Name, string RawId, string Id)> Entries = new();
+        internal string[] Ids = Array.Empty<string>();
+        internal int Field, Start, Size;
+        internal string Issue;
+        internal string Key => "mods:" + Field;
         internal byte[] Txt;
-        internal int Count;
+        internal int? Count;
         internal string Summary => $"{Ids.Length} unique Workshop IDs · {Entries.Count - Ids.Length} skipped (missing or repeated ID)" +
             (Count == Entries.Count ? "" : $" · Partial read, {Count - Entries.Count} unread");
     }
@@ -63,28 +68,45 @@ internal sealed partial class Package
     private static byte[] Skyve(IEnumerable<string> ids) =>
         Encoding.ASCII.GetBytes(string.Concat(ids.Select(id => id + "\r\n")));
 
-    internal ModList ModsOf(Resource row)
+    internal static ModList SingleMod(ModList[] lists) =>
+        lists?.Length == 1 && lists[0].Count.HasValue ? lists[0] : null;
+
+    internal ModList[] ModsOf(Resource row)
     {
-        if (world != null && row == world.Root) return world.Mods;
-        if (row.ModStart < 0 || !row.CanExport || row.Error != null ||
-            row.Type is not (100 or 101 or 103) || row.Value("root") != TypeName(row.Type)) return null;
-        var list = new ModList();
-        var r = new Reader(data, row.Offset + row.ModStart, Math.Min(row.Size - row.ModStart, 16 * 1024 * 1024));
-        try
+        if (world != null && row == world.Root) return world.ModFields;
+        if (row.ModFields == null || !row.CanExport || row.Error != null ||
+            row.Type is not (100 or 101 or 103) || row.Value("root") != TypeName(row.Type)) return Array.Empty<ModList>();
+        int budget = 16 * 1024 * 1024, left = 100000;
+        var lists = new List<ModList>();
+        foreach (var (field, start, size) in row.ModFields)
         {
-            list.Count = r.Count(0);
-            for (int i = 0; i < list.Count; i++)
+            var list = new ModList { Field = field, Start = start, Size = size };
+            lists.Add(list);
+            if (size < 4 || start < 0 || start > row.Size - size)
+            { list.Issue = "Unsupported list type or unconfirmed range."; continue; }
+            if (budget < 4) { list.Issue = "Recorded mods byte limit."; continue; }
+            var r = new Reader(data, row.Offset + start, Math.Min(size, budget));
+            budget -= r.Length;
+            try
             {
-                string name = r.Str(4096);
-                string id = WorkshopId(unchecked((ulong)r.I64()));
-                if (id == null && name is "0" or "18446744073709551615") name = "";
-                list.Entries.Add((name, id));
+                int count = r.Count(0);
+                list.Count = count;
+                for (int i = 0; i < count; i++)
+                {
+                    if (left == 0) { list.Issue = "Recorded mods entry limit."; break; }
+                    string name = r.Str(4096);
+                    ulong raw = unchecked((ulong)r.I64());
+                    string id = WorkshopId(raw);
+                    list.Entries.Add((name, id ?? raw.ToString(CultureInfo.InvariantCulture), id));
+                    left--;
+                }
             }
+            catch (InvalidDataException e)
+            { list.Issue = r.Length < size ? "Recorded mods byte limit." : row.Warning ?? e.Message; }
+            list.Ids = list.Entries.Select(e => e.Id).Where(id => id != null).Distinct().ToArray();
+            if (row.ModFields.Count == 1) list.Txt = Skyve(list.Ids);
         }
-        catch (InvalidDataException) { if (list.Count == 0) return null; }
-        list.Ids = list.Entries.Select(e => e.Id).Where(id => id != null).Distinct().ToArray();
-        list.Txt = Skyve(list.Ids);
-        return list;
+        return lists.ToArray();
     }
 
     internal bool WorldRoot(Resource row) => row.Type is (100 or 101) && Main.Length > 0 && row.Name == Main &&
@@ -95,10 +117,11 @@ internal sealed partial class Package
     {
         if (world != null) return row == world.Root || row == world.Source ? world : null;
         if (!WorldRoot(row)) return null;
-        var result = new World { Root = row, Mods = ModsOf(row) };
+        var result = new World { Root = row, ModFields = ModsOf(row) };
         var card = result.Card;
         var fields = new Fields();
         ReadCard(row, row, fields);
+        MetadataRows(card, row, fields);
         string Missing(string key) => fields.ContainsKey(key) ? "Unconfirmed" :
             row.Warning == null ? "Not recorded" : "Incomplete read";
         string Value(string key, string wire = "System.String") =>
