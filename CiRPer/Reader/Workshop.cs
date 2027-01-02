@@ -23,6 +23,7 @@ internal sealed partial class Workshop
         internal readonly Dictionary<Item, bool> Targets = new();
         internal readonly List<string> Notes = new();
         private int remaining = 32768;
+        private bool notesOmitted;
 
         internal Item(Workshop owner, string name, int id)
         {
@@ -34,9 +35,11 @@ internal sealed partial class Workshop
         internal void Note(string s)
         {
             if (string.IsNullOrEmpty(s)) return;
-            if (s.Length > remaining || s.Length > Owner.textBudget)
+            // Allow for the separator. One shared notice per item stays outside the text budgets.
+            if (s.Length >= remaining || s.Length >= Owner.textBudget)
             {
-                Issue ??= "Evidence display limit reached.";
+                if (!notesOmitted) Notes.Add("Evidence display limit reached.");
+                notesOmitted = true;
                 return;
             }
             remaining -= s.Length + 1;
@@ -391,8 +394,9 @@ internal sealed partial class Workshop
                     try { package = new Package(file, bytes); }
                     catch (Exception e) when (!set.Single && Recoverable(e))
                     {
-                        file.Kind = "Invalid CRP";
-                        set.Skip(file, "CRP parsing failed. Scanning unstructured bytes.");
+                        bool exhausted = e is Package.MetadataLimitException;
+                        file.Kind = exhausted ? "CRP inspection limit" : "Invalid CRP";
+                        set.Skip(file, (exhausted ? e.Message : "CRP parsing failed.") + " Scanning unstructured bytes.");
                         set.ScanCode(file, bytes, "file");
                         continue;
                     }

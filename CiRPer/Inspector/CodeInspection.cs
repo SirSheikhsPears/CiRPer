@@ -938,7 +938,8 @@ internal sealed class CodeInspection
         else if (verified != 0 && result.ImportIssue == null)
             result.Imports = imports;
         current = 0;
-        if (detailBudget < 0) Issue("Finding detail limit reached. Counts include further matches.");
+        if (detailBudget < 0) result.Details.Add("Finding detail limit reached. Counts include further matches.");
+        bool pathsOmitted = false;
         for (int i = 0; i < findings.Count; i++)
         {
             var hit = findings[i];
@@ -961,9 +962,10 @@ internal sealed class CodeInspection
                     detailBudget -= path.Length;
                     result.Details.Add(path);
                 }
-                else Issue("Local path detail limit reached.");
+                else pathsOmitted = true;
             }
         }
+        if (pathsOmitted) result.Details.Add("Local path detail limit reached.");
         if (issues > 16) result.Details.Add($"{issues - 16} more inspection issues.");
         result.Coverage = $"IL bodies processed: {methods}/{bodies} identified IL bodies · MethodDefs: {rows[6]} · " +
             $"Constructors declared: {constructors} · Bodyless declarations: {declarations} · Unsupported: {unsupported} · " +

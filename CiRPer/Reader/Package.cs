@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
-using System.Web.Script.Serialization;
 
 namespace CrpInspector;
 
@@ -47,6 +46,8 @@ internal sealed class Resource
 
 internal sealed partial class Package
 {
+    internal sealed class MetadataLimitException() : IOException("Package metadata budget exhausted.") { }
+
     internal const int MaxBytes = 256 * 1024 * 1024;
     private readonly byte[] data;
     internal readonly Workshop.Item Origin;
@@ -142,8 +143,7 @@ internal sealed partial class Package
         using var md5 = MD5.Create();
         Sha256 = origin.Sha256;
         long work = 5L * Size + 16777216;
-        int descriptions = 32 * 1024 * 1024;
-        var json = new JavaScriptSerializer();
+        long metadataBudget = 32 * 1024 * 1024;
         void Charge(Resource item)
         {
             work -= item.Size;
@@ -152,13 +152,31 @@ internal sealed partial class Package
         }
         void Append(Resource item)
         {
-            ChargeText(json.Serialize(item).Length);
+            // Charge stored input, not formatted numbers, range labels or diagnostics.
+            foreach (var entry in item.Info)
+            {
+                if (entry.Value is string text && entry.Key is
+                    "stored" or "root" or "name" or "tag" or "shader" or "mesh" or "unsupportedField" or
+                    "aiAssembly" or "aiVersion" or "aiToken" or "assetRef" or "imageRef" or "steamPreviewRef" or
+                    "userDataRef" or "localeOverrideRef" or "templateName" or "m_UIEditorCategory")
+                    metadataBudget -= text.Length;
+                else if (entry.Value is List<string[]> links)
+                    foreach (var link in links)
+                    {
+                        // Native emits a fixed kind and, for some kinds, generated indices.
+                        // All slots cost space even when empty, null or used for an index.
+                        metadataBudget -= 2 + 3 * link.Length + link[0].Length;
+                        int first = link[0] switch
+                        {
+                            "laneProp" => 3,
+                            "path" or "model" or "renderer" => 2,
+                            _ => 1
+                        };
+                        for (int i = first; i < link.Length; i++) metadataBudget -= link[i]?.Length ?? 0;
+                    }
+            }
+            if (metadataBudget < 0) throw new MetadataLimitException();
             Rows.Add(item);
-        }
-        void ChargeText(int length)
-        {
-            descriptions -= length;
-            if (descriptions < 0) throw new InvalidDataException("Resource description limit exceeded.");
         }
 
         foreach (var owner in Records.Concat(gaps))
@@ -180,12 +198,7 @@ internal sealed partial class Package
                 Append(part);
             }
         }
-        // Charge only new JSON members, including the separator and colon.
-        Classify((item, key, value) =>
-        {
-            ChargeText(json.Serialize(key).Length + json.Serialize(value).Length + (item.Info.Count == 0 ? 1 : 2));
-            item.Info.Add(key, value);
-        });
+        Classify((item, key, value) => item.Info.Add(key, value));
         var blocked = Rows.Where(r => r.Size > 0 && (r.PE != null || r.Protected ||
             r.Info.ContainsKey("scan") || r.Type == 51)).OrderBy(r => r.Offset).ToArray();
         if (blocked.Length != 0)
